@@ -23,7 +23,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/daemon.md", "docs/specs/
 - **Inbound Callers**: `src/daemon.rs` (evaluating incoming `EXEC_FG` / `EXEC_DETACH` binary frames and rendering `RULES` / `STATUS` responses), `src/cli.rs` (`--init-config` and offline `--rules` validation).
 - **Outbound Dependencies**: Rust standard library (`std::fs::symlink_metadata`, `std::os::unix::fs::MetadataExt`, `std::net::IpAddr`), `serde`, `toml`, `ipnet`, `url`, `regex`.
 - **`interface_contract`**: `PolicyConfig::load_with_source`, `PolicyConfig::default_toml`, `PolicyConfig::resolve_host`, `PolicyConfig::evaluate`, `validate_env_overrides`, `TargetMatcher::matches`, `build_remote_ssh_args`.
-- **`verify_cmd`**: `cargo test policy target ssh`
+- **`verify_cmd`**: `cargo test policy:: && cargo test target:: && cargo test ssh::`
 
 ## Scope & Domain Rules
 - **Purpose**: Parses and validates `~/.saphan/config.toml`, resolves `[policies]` inheritance onto `[hosts]`, enforces working-directory, environment-variable, flag, and `curl` URL target constraints, and constructs injection-proof multiplexed OpenSSH `argv` vectors for `@<remote>` targets.
@@ -118,4 +118,4 @@ allow = [
 ## Acceptance & Verification
 - **Happy Path**: Valid `0600` TOML loads cleanly, merges `policies.default` + `extends` list + `hosts.<name>`, permits safe `-e RUST_LOG=debug`, permits `curl` to `127.0.0.1` and `.oops`, permits arbitrary commands under `cmd = "*"` on test hosts, and formats single-quoted `ControlMaster` SSH commands with `--`.
 - **Edge / Error Path**: `0644`/`0664` or symlinked `config.toml`, `extends` pointing to a `hosts` entry or forming a cycle, dangerous `-e DYLD_INSERT_LIBRARIES=...` / `-e GIT_SSH_COMMAND=...`, unconfigured `@remote`, `git -c ... push`, `git push -vf`, `curl -L`, `curl -d @secret`, or shell metacharacters in remote args are rejected or neutralized without shell injection.
-- **Automated Command**: Run `cargo test policy target ssh`; MUST exit `0`.
+- **Automated Command**: Run `cargo test policy:: && cargo test target:: && cargo test ssh::`; MUST exit `0`.

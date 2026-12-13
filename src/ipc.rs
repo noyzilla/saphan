@@ -42,6 +42,10 @@ pub enum RequestFrame {
         selector: String,
         tail_lines: u32,
     },
+    LogsFollow {
+        selector: String,
+        tail_lines: u32,
+    },
     Attach {
         selector: String,
     },
@@ -141,6 +145,14 @@ impl RequestFrame {
                 buf.push(0x08);
                 put_str(&mut buf, selector);
             }
+            Self::LogsFollow {
+                selector,
+                tail_lines,
+            } => {
+                buf.push(0x09);
+                put_str(&mut buf, selector);
+                buf.extend_from_slice(&tail_lines.to_le_bytes());
+            }
         }
         buf
     }
@@ -214,6 +226,14 @@ impl RequestFrame {
             0x08 => {
                 let selector = read_str(&mut cur)?;
                 Ok(Self::Kill { selector })
+            }
+            0x09 => {
+                let selector = read_str(&mut cur)?;
+                let tail_lines = read_u32(&mut cur)?;
+                Ok(Self::LogsFollow {
+                    selector,
+                    tail_lines,
+                })
             }
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -888,6 +908,10 @@ mod tests {
             RequestFrame::Logs {
                 selector: "dev-api".to_string(),
                 tail_lines: 100,
+            },
+            RequestFrame::LogsFollow {
+                selector: "dev-api".to_string(),
+                tail_lines: 20,
             },
             RequestFrame::Attach {
                 selector: "dev-api".to_string(),

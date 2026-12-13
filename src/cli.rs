@@ -35,7 +35,9 @@ pub enum CliAction {
     Enable,
     Disable,
     Daemon,
-    Jobs,
+    Jobs {
+        follow: bool,
+    },
     Watch,
     InitConfig {
         force: bool,
@@ -46,6 +48,7 @@ pub enum CliAction {
     Logs {
         selector: String,
         tail_lines: u32,
+        follow: bool,
     },
     Attach {
         selector: String,
@@ -103,7 +106,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--jobs" | "--ps" => {
                 ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
-                return Ok(CliAction::Jobs);
+                let mut follow = false;
+                for extra in &args[i + 1..] {
+                    match extra.as_str() {
+                        "-f" | "--follow" => follow = true,
+                        other => {
+                            return Err(format!(
+                                "unexpected option {other:?} after {tok} (allowed: -f, --follow)"
+                            ));
+                        }
+                    }
+                }
+                return Ok(CliAction::Jobs { follow });
             }
             "--watch" => {
                 ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
@@ -153,18 +167,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--logs" => {
                 ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
-                let sel = args
-                    .get(i + 1)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| "usage: saphan --logs <job-id|name> [-n <lines>]".to_string())?
-                    .clone();
+                let mut selector: Option<String> = None;
                 let mut tail_lines: u32 = 100;
-                let mut j = i + 2;
+                let mut follow = false;
+                let mut j = i + 1;
                 while j < args.len() {
                     match args[j].as_str() {
+                        "-f" | "--follow" => {
+                            follow = true;
+                            j += 1;
+                        }
                         "-n" | "--lines" => {
                             let raw = args.get(j + 1).ok_or_else(|| {
-                                "flag '-n/--lines' requires a positive line count".to_string()
+                                "flag '-n/--lines' requires a non-negative line count".to_string()
                             })?;
                             tail_lines = raw
                                 .parse::<u32>()
@@ -177,15 +192,26 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                                     format!("invalid line count {raw:?} for --logs")
                                 })?;
                                 j += 1;
-                            } else {
+                            } else if other.starts_with('-') {
                                 return Err(format!("unexpected option {other:?} after --logs"));
+                            } else if selector.is_none() && !other.trim().is_empty() {
+                                selector = Some(other.to_string());
+                                j += 1;
+                            } else {
+                                return Err(format!(
+                                    "unexpected argument {other:?} after --logs (usage: saphan --logs [-f] [-n <lines>] <job-id|name>)"
+                                ));
                             }
                         }
                     }
                 }
+                let sel = selector.ok_or_else(|| {
+                    "usage: saphan --logs [-f|--follow] [-n <lines>] <job-id|name>".to_string()
+                })?;
                 return Ok(CliAction::Logs {
                     selector: sel,
                     tail_lines,
+                    follow,
                 });
             }
             "-d" | "--detach" => {
@@ -350,19 +376,38 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
             }
         },
         CliAction::Rules { target } => run_rules_cmd(&ipc_dir, &target),
-        CliAction::Jobs => relay_simple_request(&ipc_dir, &RequestFrame::Jobs),
+        CliAction::Jobs { follow } => {
+            if follow {
+                run_jobs_follow_cmd(&ipc_dir)
+            } else {
+                relay_simple_request(&ipc_dir, &RequestFrame::Jobs)
+            }
+        }
         CliAction::Logs {
             selector,
             tail_lines,
-        } => relay_simple_request(
-            &ipc_dir,
-            &RequestFrame::Logs {
-                selector,
-                tail_lines,
-            },
-        ),
+            follow,
+        } => {
+            if follow {
+                relay_detachable_stream(
+                    &ipc_dir,
+                    &RequestFrame::LogsFollow {
+                        selector,
+                        tail_lines,
+                    },
+                )
+            } else {
+                relay_simple_request(
+                    &ipc_dir,
+                    &RequestFrame::Logs {
+                        selector,
+                        tail_lines,
+                    },
+                )
+            }
+        }
         CliAction::Attach { selector } => {
-            relay_simple_request(&ipc_dir, &RequestFrame::Attach { selector })
+            relay_detachable_stream(&ipc_dir, &RequestFrame::Attach { selector })
         }
         CliAction::Kill { selector } => {
             relay_simple_request(&ipc_dir, &RequestFrame::Kill { selector })
@@ -426,6 +471,127 @@ fn relay_simple_request(ipc_dir: &Path, req: &RequestFrame) -> i32 {
             }
         }
     }
+}
+
+fn relay_detachable_stream(ipc_dir: &Path, req: &RequestFrame) -> i32 {
+    let code = relay_simple_request(ipc_dir, req);
+    if code == 130 && SIGNAL_ABORT.load(Ordering::Relaxed) {
+        0
+    } else {
+        code
+    }
+}
+
+struct TtyCursorGuard {
+    active: bool,
+}
+
+impl Drop for TtyCursorGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x1b[?25h\n");
+            let _ = out.flush();
+        }
+    }
+}
+
+pub fn render_tty_live_frame(first_frame: bool, clock: &str, body: &str) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(body.len() + 192);
+    if first_frame {
+        frame.extend_from_slice(b"\x1b[?25l\x1b[2J\x1b[H");
+    } else {
+        frame.extend_from_slice(b"\x1b[H");
+    }
+    let _ = write!(
+        frame,
+        "Every 1.0s: saphan --jobs (Ctrl+C to exit)   {clock}\x1b[K\n\x1b[K\n"
+    );
+    let trimmed = body.trim_end_matches('\n');
+    for line in trimmed.split('\n') {
+        frame.extend_from_slice(line.as_bytes());
+        frame.extend_from_slice(b"\x1b[K\n");
+    }
+    frame.extend_from_slice(b"\x1b[J");
+    frame
+}
+
+fn format_local_clock() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as libc::time_t;
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+        }
+    }
+    let secs = now as u64;
+    format!(
+        "{:02}:{:02}:{:02}Z",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
+}
+
+fn run_jobs_follow_cmd(ipc_dir: &Path) -> i32 {
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let _cursor_guard = TtyCursorGuard { active: is_tty };
+    let mut out = io::stdout();
+    let mut first_frame = true;
+
+    while !SIGNAL_ABORT.load(Ordering::Relaxed) {
+        let clock = format_local_clock();
+        let body = if is_daemon_alive(ipc_dir) {
+            let mut snap_out = Vec::with_capacity(512);
+            let mut snap_err = Vec::new();
+            match execute_request(
+                ipc_dir,
+                &RequestFrame::Jobs,
+                Some(&SIGNAL_ABORT),
+                &mut snap_out,
+                &mut snap_err,
+            ) {
+                Ok(_) => String::from_utf8_lossy(&snap_out).into_owned(),
+                Err(e) => format!("[error querying jobs: {e}]\n"),
+            }
+        } else {
+            "[daemon stopped - waiting for 'saphan --enable'...]\n".to_string()
+        };
+
+        if SIGNAL_ABORT.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if is_tty {
+            let frame = render_tty_live_frame(first_frame, &clock, &body);
+            if out.write_all(&frame).is_err() || out.flush().is_err() {
+                break;
+            }
+        } else {
+            if !first_frame && out.write_all(b"\n").is_err() {
+                break;
+            }
+            let header = format!("[{clock}] saphan --jobs\n");
+            if out.write_all(header.as_bytes()).is_err()
+                || out.write_all(body.as_bytes()).is_err()
+                || out.flush().is_err()
+            {
+                break;
+            }
+        }
+        first_frame = false;
+
+        for _ in 0..20 {
+            if SIGNAL_ABORT.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    0
 }
 
 fn run_status_cmd(ipc_dir: &Path) -> i32 {
@@ -595,23 +761,23 @@ USAGE:
   saphan -d [--name <label>] [@<remote>] <cmd> [args...]   Start detached background session
 
 SESSION & MONITOR FLAGS:
-  -d, --detach                 Run command in a detached background session (survives turn exit)
-      --name <label>           Assign human-readable label to a detached session
-  -e, --env <KEY=VAL>          Pass safe environment variable override (repeatable)
-      --jobs, --ps             List active foreground jobs and detached sessions
-      --logs <id|name> [-n N]  Show buffered output from a detached session (default 100 lines)
-      --attach <id|name>       Attach live to a detached session (Ctrl+C detaches safely)
-      --kill <id|name|all>     Terminate matching job(s) or detached session(s) (-pgid)
-      --watch                  Watch live command execution & policy events (ideal for tmux)
+  -d, --detach                       Run command in a detached background session (survives turn exit)
+      --name <label>                 Assign human-readable label to a detached session
+  -e, --env <KEY=VAL>                Pass safe environment variable override (repeatable)
+      --jobs, --ps [-f|--follow]     List active/retained jobs (pass -f for live 1s table refresh)
+      --logs [-f] [-n N] <id|name>   Show buffered detached logs (pass -f to follow live like tail -f)
+      --attach <id|name>             Attach live to full detached session backlog (Ctrl+C detaches)
+      --kill <id|name|all>           Terminate matching job(s) or detached session(s) (-pgid)
+      --watch                        Watch live command execution & policy events (ideal for tmux)
 
 DAEMON & POLICY FLAGS:
-      --status                 Show daemon health, PID, and policy status (default with no args)
-      --rules [@<remote>]      Inspect effective allow/deny rules for all hosts or one host
-      --init-config [--force]  Write starter ~/.saphan/config.toml (mode 0600)
-      --enable                 Install and start ~/Library/LaunchAgents/com.noyzilla.saphan.plist
-      --disable                Stop active jobs, unload LaunchAgent, and remove /tmp/saphan-<uid>
-  -V, --version                Print saphan version
-  -h, --help                   Show this help text
+      --status                       Show daemon health, PID, and policy status (default with no args)
+      --rules [@<remote>]            Inspect effective allow/deny rules for all hosts or one host
+      --init-config [--force]        Write starter ~/.saphan/config.toml (mode 0600)
+      --enable                       Install and start ~/Library/LaunchAgents/com.noyzilla.saphan.plist
+      --disable                      Stop active jobs, unload LaunchAgent, and remove /tmp/saphan-<uid>
+  -V, --version                      Print saphan version
+  -h, --help                         Show this help text
 
 EXAMPLES:
   saphan git push
@@ -619,7 +785,8 @@ EXAMPLES:
   saphan curl -s https://myapp.web.oops/health | jq .
   saphan @prod-01 ls -l
   saphan -d --name dev-api -e RUST_LOG=debug cargo run
-  saphan --logs dev-api -n 50
+  saphan --jobs -f
+  saphan --logs dev-api -n 50 -f
   saphan --watch"#,
         env!("CARGO_PKG_VERSION")
     );
@@ -706,20 +873,69 @@ mod tests {
                 argv: vec_s(&["ps", "aux"]),
             }
         );
-        assert_eq!(parse_cli_args(&vec_s(&["--ps"])).unwrap(), CliAction::Jobs);
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--ps"])).unwrap(),
+            CliAction::Jobs { follow: false }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--jobs", "-f"])).unwrap(),
+            CliAction::Jobs { follow: true }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--ps", "--follow"])).unwrap(),
+            CliAction::Jobs { follow: true }
+        );
+        assert!(parse_cli_args(&vec_s(&["--jobs", "--bogus"])).is_err());
 
         assert_eq!(
             parse_cli_args(&vec_s(&["--logs", "api", "-n", "25"])).unwrap(),
             CliAction::Logs {
                 selector: "api".to_string(),
                 tail_lines: 25,
+                follow: false,
             }
         );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--logs", "api", "-f", "-n", "20"])).unwrap(),
+            CliAction::Logs {
+                selector: "api".to_string(),
+                tail_lines: 20,
+                follow: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--logs", "-f", "api"])).unwrap(),
+            CliAction::Logs {
+                selector: "api".to_string(),
+                tail_lines: 100,
+                follow: true,
+            }
+        );
+        assert!(parse_cli_args(&vec_s(&["--logs", "-f"])).is_err());
 
         // --name without -d must fail
         assert!(parse_cli_args(&vec_s(&["--name", "api", "cargo", "run"])).is_err());
         // Unknown leading flag must fail
         assert!(parse_cli_args(&vec_s(&["--bogus", "ls"])).is_err());
+    }
+
+    #[test]
+    fn render_tty_live_frame_emits_flicker_free_ansi_sequences() {
+        let f1 = String::from_utf8(render_tty_live_frame(
+            true,
+            "05:16:00",
+            "No active or retained saphan jobs.\n",
+        ))
+        .unwrap();
+        assert!(f1.starts_with("\x1b[?25l\x1b[2J\x1b[H"));
+        assert!(f1.contains("05:16:00\x1b[K\n"));
+        assert!(f1.ends_with("No active or retained saphan jobs.\x1b[K\n\x1b[J"));
+
+        let f2 =
+            String::from_utf8(render_tty_live_frame(false, "05:16:01", "ROW1\nROW2\n")).unwrap();
+        assert!(f2.starts_with("\x1b[H"));
+        assert!(!f2.contains("\x1b[2J"));
+        assert!(f2.ends_with("ROW1\x1b[K\nROW2\x1b[K\n\x1b[J"));
     }
 
     #[test]

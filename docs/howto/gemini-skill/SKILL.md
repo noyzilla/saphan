@@ -48,6 +48,7 @@ Routes allowlisted commands out of socket-restricted macOS sandboxes to the host
 ## Gotchas
 
 - Place `saphan` modifiers (`-d`, `--name <label>`, `-e KEY=VAL`) strictly before `@<remote>` or `<cmd>`. Every flag after `<cmd>` (such as `saphan oops up -d` or `saphan ls -l`) passes verbatim to `<cmd>`.
+- Use one-shot `saphan --jobs` and `saphan --logs <label> -n 50` inside non-interactive agent turns; reserve `-f` / `--follow`, `--attach`, and `--watch` for interactive human terminals.
 - Omitting `@<remote>` always runs on the local Mac (`[hosts.local]`), never on a remote server.
 - If `saphan --status` reports `stopped` or `command not found`, ask the user to install and enable `saphan` on their Mac (`cargo build --release && sudo install -m 755 target/release/saphan /usr/local/bin/saphan && saphan --enable`).
 - If a command exits with code `126`, inspect `saphan --rules` and ask the user before adding new rules to `~/.saphan/config.toml` on their Mac.

@@ -12,8 +12,8 @@ agents-dependencies:
 ## Subsystem Ownership Registry
 | Subsystem | Spec | `write_scope` | `verify_cmd` |
 | --- | --- | --- | --- |
-| `policy` | `docs/specs/policy.md` | `src/policy.rs`, `src/target.rs`, `src/ssh.rs`, `docs/specs/policy.md` | `cargo test policy target ssh` |
-| `daemon` | `docs/specs/daemon.md` | `src/ipc.rs`, `src/daemon.rs`, `src/launchd.rs`, `docs/specs/daemon.md` | `cargo test ipc daemon launchd` |
+| `policy` | `docs/specs/policy.md` | `src/policy.rs`, `src/target.rs`, `src/ssh.rs`, `docs/specs/policy.md` | `cargo test policy:: && cargo test target:: && cargo test ssh::` |
+| `daemon` | `docs/specs/daemon.md` | `src/ipc.rs`, `src/daemon.rs`, `src/launchd.rs`, `docs/specs/daemon.md` | `cargo test ipc:: && cargo test daemon:: && cargo test launchd::` |
 | `cli` | `docs/specs/cli.md` | `Cargo.toml`, `src/lib.rs`, `src/main.rs`, `src/cli.rs`, `tests/**`, `docs/howto/gemini-skill/SKILL.md`, `docs/specs/cli.md` | `cargo test && cargo clippy --all-targets -- -D warnings` |
 
 ## Core Verification Commands

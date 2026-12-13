@@ -21,7 +21,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - **`read_only`**: `CONTEXT.md`, `ARCHITECTURE.md`, `docs/specs/policy.md`, `docs/specs/daemon.md`, `src/policy.rs`, `src/ipc.rs`, `src/daemon.rs`, `src/launchd.rs`
 - **Inbound Callers**: Sandboxed AI agents (Gemini App) and macOS operators invoking `saphan` from terminal/`tmux` shells or `launchd`.
 - **Outbound Dependencies**: `src/policy.rs`, `src/ipc.rs`, `src/daemon.rs`, `src/launchd.rs`.
-- **`interface_contract`**: `saphan` CLI argument grammar, separated `stdout`/`stderr` streaming, exit status relay, and `docs/howto/gemini-skill/SKILL.md`.
+- **`interface_contract`**: `saphan` CLI argument grammar, separated `stdout`/`stderr` streaming, live table refresh (`--jobs -f`), tail-follow log streaming (`--logs -f`), exit status relay, and `docs/howto/gemini-skill/SKILL.md`.
 - **`verify_cmd`**: `cargo test && cargo clippy --all-targets -- -D warnings`
 
 ## Scope & Domain Rules
@@ -29,12 +29,14 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - **Invariants**:
   - **Stop-at-First-Positional Parsing**:
     - Leading flags beginning with `-` are interpreted by `saphan` ONLY before the first positional token (`@<remote>` or `<cmd>`) or `--`.
-    - Once `<cmd>` is reached (or after `@<remote>`), every remaining argument (such as `-l`, `-i`, `-d`, `--force`, `--help`) belongs strictly to `<cmd>`.
+    - Once `<cmd>` is reached (or after `@<remote>`), every remaining argument (such as `-l`, `-i`, `-d`, `-f`, `--force`, `--help`) belongs strictly to `<cmd>`.
     - Execution modifiers `-d`/`--detach`, `--name <label>` (valid with `-d`), and repeatable `-e KEY=VAL`/`--env KEY=VAL` may appear before `@<remote>` / `<cmd>`.
     - Unknown leading flags before `<cmd>` fail fast with exit code `2` and a usage hint.
   - **Default Local Target Guarantee**: Omitting `@<remote>` (`saphan ls -l`, `saphan oops ps -a`) ALWAYS sets `target = ""` (`hosts.local` on the workstation Mac) and never routes to any remote server.
   - **Daemon-Backed `--status`, `--rules`, `--jobs`, `--logs`, `--attach`, `--kill`**:
-    - When `is_daemon_alive(ipc_dir)` is true (`alive.fifo` probe), all inspection and session commands query the live daemon directly via FIFO opcodes (`Status`, `Rules`, `Jobs`, `Logs`, `Attach`, `Kill`), working seamlessly inside `$HOME`-remapped sandboxes without reading `~/.saphan/config.toml` from the client.
+    - When `is_daemon_alive(ipc_dir)` is true (`alive.fifo` probe), all inspection and session commands query the live daemon directly via FIFO opcodes (`Status`, `Rules`, `Jobs`, `Logs`, `LogsFollow`, `Attach`, `Kill`), working seamlessly inside `$HOME`-remapped sandboxes without reading `~/.saphan/config.toml` from the client.
+    - `saphan --jobs -f` (`--follow`, or `--ps -f` / `--ps --follow`) runs a client-side `1s` live refresh loop over `RequestFrame::Jobs`: on an interactive TTY (`isatty(STDOUT_FILENO)`), it redraws the table flicker-free in place using ANSI cursor-home and line-clear sequences (`\x1b[H`, `\x1b[K`, `\x1b[J`) with a live header timestamp, automatically surviving daemon restarts (`[daemon stopped — waiting for saphan --enable...]`) and exiting `0` within `50ms` on `Ctrl+C` without killing active jobs; on non-TTY stdout, it prints plain timestamped snapshots without ANSI cursor escapes.
+    - `saphan --logs` accepts `<id|name>`, `-n <lines>` / `--lines=<lines>` (default `100`, `0` = full buffer), and `-f` / `--follow` in any order after `--logs`. With `-f`/`--follow`, it dispatches `RequestFrame::LogsFollow` to stream the last `N` buffered lines followed by live output until the session exits or `Ctrl+C` detaches the viewer safely.
     - When the daemon is stopped, `--status` reports `stopped` (exit `0`) and `--rules` falls back to loading `~/.saphan/config.toml` directly on the host when accessible.
   - **Gemini App Skill (`docs/howto/gemini-skill/SKILL.md`)**: Concise skill designed for Gemini App Skills Manager instructing sandboxed turns to route socket/network/SSH/build commands (`git push/pull/fetch`, `gh`, `curl`, `ssh`, `cargo`, `oops`, detached dev servers `-d --name`, and `@<remote>`) through `saphan` with `RequiresNetworkAccess: false`, and pointing to `$HOME/.gemini/skills/oops/SKILL.md` when working on `oops`/`oopsbox` stacks.
 
@@ -44,9 +46,9 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - `saphan [-e KEY=VAL]... <cmd> [args...]` — Foreground execution on `hosts.local` (streams `stdout` & `stderr` separately, relays exit code).
 - `saphan [-e KEY=VAL]... @<remote> <cmd> [args...]` — Foreground execution on `hosts.<remote>` over multiplexed SSH.
 - `saphan -d [--name <label>] [-e KEY=VAL]... [@<remote>] <cmd> [args...]` — Start a `tmux`-style detached background session in the daemon and print `<job_id>` (`<label>`).
-- `saphan --logs <id|name> [-n <lines>]` — Print buffered output from a running or recently finished detached session (default `100` lines).
-- `saphan --attach <id|name>` — Stream buffered output + live output of a running detached session (`Ctrl+C` detaches without killing the session).
-- `saphan --jobs` (alias `--ps`) — List active foreground jobs and detached sessions (`JOB ID`, `NAME`, `MODE`, `PID/PGID`, `TARGET`, `STATE`, `ELAPSED`, `COMMAND`).
+- `saphan --logs [-f|--follow] [-n <lines>] <id|name>` (flags accepted before or after `<id|name>`) — Print buffered output from a running or recently finished detached session (default `100` lines), optionally following live output like `tail -n N -f` (`Ctrl+C` detaches without killing the session).
+- `saphan --attach <id|name>` — Stream full `512 KiB` buffered backlog + live output of a running detached session (`Ctrl+C` detaches without killing the session).
+- `saphan --jobs [-f|--follow]` (alias `--ps [-f|--follow]`) — List active foreground jobs and detached sessions (`JOB ID`, `NAME`, `MODE`, `PID`, `TARGET`, `STATE`, `ELAPSED`, `COMMAND`), or refresh the table live in place every `1s` when `-f`/`--follow` is passed.
 - `saphan --kill <id|name|all>` (or `--kill=...`) — Terminate matching active job(s) or detached session(s) via `-pgid`.
 - `saphan --watch` — Stream live command execution and policy rejection events in real time (ideal for a dedicated host `tmux` pane).
 - `saphan [--status]` — Print daemon status (`running`/`stopped`), PID, version, policy path/source/validity, and active fg/detached counts.
@@ -60,6 +62,6 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - `saphan -- [@<remote>] <cmd> [args...]` — Explicit end-of-flags delimiter.
 
 ## Acceptance & Verification
-- **Happy Path**: `saphan curl -i https://myapp.web.oops/health` passes `-i` to `curl`; `saphan -d --name web python3 -m http.server` detaches cleanly while `saphan oops up -d` passes `-d` verbatim to `oops`; `saphan @prod-01 ls -l` sets `target = "@prod-01"` and `argv = ["ls", "-l"]`; `saphan ps aux` executes `/bin/ps aux` while `saphan --ps` lists active `saphan` jobs.
-- **Edge / Error Path**: `saphan --bogus ls` exits `2`; `saphan --name foo ls` without `-d` exits `2`; invoking `saphan ls` when the daemon is stopped returns a clear error instructing the operator to run `saphan --enable` on the host Mac.
+- **Happy Path**: `saphan curl -i https://myapp.web.oops/health` passes `-i` to `curl`; `saphan -d --name web python3 -m http.server` detaches cleanly while `saphan oops up -d` passes `-d` verbatim to `oops`; `saphan --jobs -f` and `saphan --ps --follow` parse into live table refresh mode; `saphan --logs api -f -n 20` and `saphan --logs -f api` both stream the last `20` lines followed by live chunks.
+- **Edge / Error Path**: `saphan --bogus ls` exits `2`; `saphan --jobs --bogus` exits `2`; `saphan --logs -f` without `<id|name>` exits `2`; `saphan --name foo ls` without `-d` exits `2`; pressing `Ctrl+C` during `--jobs -f` or `--logs <name> -f` exits cleanly without terminating the underlying detached session.
 - **Automated Command**: Run `cargo test && cargo clippy --all-targets -- -D warnings`; MUST exit `0`.

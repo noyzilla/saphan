@@ -28,11 +28,11 @@ saphan curl -s https://myapp.web.oops/health | jq .
 # Run commands on a configured remote host over multiplexed SSH (ControlMaster)
 saphan @prod-01 ls -l
 
-# tmux-style detached background sessions & live operator monitor
+# tmux-style detached background sessions & live operator monitors
 saphan -d --name api cargo run
-saphan --logs api -n 50
+saphan --jobs -f
+saphan --logs api -n 50 -f
 saphan --attach api
-saphan --jobs
 saphan --kill api
 saphan --watch
 ```

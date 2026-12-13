@@ -64,6 +64,7 @@ struct DetachedSessionEntry {
     pgid: i32,
     argv: Vec<String>,
     started_at: Instant,
+    finished_at: Option<Instant>,
     finished: bool,
     exit_code: Option<i32>,
     status_label: String,
@@ -86,6 +87,7 @@ impl DetachedSessionEntry {
 
     fn mark_finished(&mut self, exit_code: i32, label: &str) {
         self.finished = true;
+        self.finished_at = Some(Instant::now());
         self.exit_code = Some(exit_code);
         self.status_label = label.to_string();
         for tx in self.viewers.drain(..) {
@@ -432,8 +434,20 @@ fn handle_job(
             selector,
             tail_lines,
         } => handle_logs(state, &selector, tail_lines, out_w, err_w, ctl_w),
+        RequestFrame::LogsFollow {
+            selector,
+            tail_lines,
+        } => handle_logs_follow(
+            state,
+            shutdown_flag,
+            &selector,
+            tail_lines,
+            out_w,
+            err_w,
+            ctl_w,
+        ),
         RequestFrame::Attach { selector } => {
-            handle_attach(state, shutdown_flag, &selector, out_w, err_w, ctl_w)
+            handle_logs_follow(state, shutdown_flag, &selector, 0, out_w, err_w, ctl_w)
         }
         RequestFrame::Kill { selector } => handle_kill(cfg, state, &selector, out_w, err_w, ctl_w),
     }
@@ -727,6 +741,7 @@ fn handle_exec_detach(
         pgid,
         argv: argv.to_vec(),
         started_at,
+        finished_at: None,
         finished: false,
         exit_code: None,
         status_label: "running".to_string(),
@@ -1024,6 +1039,11 @@ fn handle_jobs_table(
                             Some(c) if g.finished => format!("{}({c})", g.status_label),
                             _ => g.status_label.clone(),
                         };
+                        let elapsed_secs = g
+                            .finished_at
+                            .unwrap_or_else(Instant::now)
+                            .saturating_duration_since(g.started_at)
+                            .as_secs();
                         let _ = writeln!(
                             out_w,
                             "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<8} {}",
@@ -1033,7 +1053,7 @@ fn handle_jobs_table(
                             g.pid,
                             g.target,
                             state_disp,
-                            format!("{}s", g.started_at.elapsed().as_secs()),
+                            format!("{elapsed_secs}s"),
                             g.argv.join(" ")
                         );
                     }
@@ -1100,10 +1120,11 @@ fn tail_byte_lines(bytes: &[u8], max_lines: usize) -> &[u8] {
     bytes
 }
 
-fn handle_attach(
+fn handle_logs_follow(
     state: &Arc<Mutex<SharedState>>,
     shutdown_flag: &Arc<AtomicBool>,
     selector: &str,
+    tail_lines: u32,
     mut out_w: File,
     mut err_w: File,
     mut ctl_w: File,
@@ -1129,12 +1150,13 @@ fn handle_attach(
     let (initial_bytes, already_finished, finished_code) = match entry.lock() {
         Ok(mut g) => {
             let snap = g.snapshot_bytes();
+            let sliced = tail_byte_lines(&snap, tail_lines as usize).to_vec();
             let fin = g.finished;
             let code = g.exit_code.unwrap_or(0);
             if !fin {
                 g.viewers.push(tx);
             }
-            (snap, fin, code)
+            (sliced, fin, code)
         }
         Err(_) => (Vec::new(), true, 1),
     };
@@ -1596,6 +1618,47 @@ allow = [
         )
         .expect("kill");
         assert_eq!(k_st.exit_code, 0);
+
+        // Test LogsFollow (-n 2 -f) slices initial tail lines and streams subsequent live lines
+        let mut f_out = Vec::new();
+        let mut f_err = Vec::new();
+        let f_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::ExecDetach {
+                name: "follow-worker".to_string(),
+                target: String::new(),
+                cwd: td.ws_dir.display().to_string(),
+                env: Vec::new(),
+                argv: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf 'L1\\nL2\\nL3\\n'; sleep 0.3; printf 'L4-LIVE\\n'; exit 3".to_string(),
+                ],
+            },
+            None,
+            &mut f_out,
+            &mut f_err,
+        )
+        .expect("exec detach follow");
+        assert_eq!(f_st.exit_code, 0);
+
+        thread::sleep(Duration::from_millis(80));
+
+        let mut lf_out = Vec::new();
+        let mut lf_err = Vec::new();
+        let lf_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::LogsFollow {
+                selector: "follow-worker".to_string(),
+                tail_lines: 2,
+            },
+            None,
+            &mut lf_out,
+            &mut lf_err,
+        )
+        .expect("logs follow");
+        assert_eq!(lf_st.exit_code, 3);
+        assert_eq!(String::from_utf8_lossy(&lf_out), "L2\nL3\nL4-LIVE\n");
     }
 
     #[test]

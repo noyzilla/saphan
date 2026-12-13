@@ -1,0 +1,741 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::daemon::{render_policy_rules, run_daemon, DaemonConfig};
+use crate::ipc::{default_ipc_dir, execute_request, is_daemon_alive, watch_events, RequestFrame};
+use crate::launchd::{disable_launchd, enable_launchd};
+use crate::policy::PolicyConfig;
+
+static SIGNAL_ABORT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_sig: libc::c_int) {
+    SIGNAL_ABORT.store(true, Ordering::Relaxed);
+}
+
+pub fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Help,
+    Version,
+    Status,
+    Enable,
+    Disable,
+    Daemon,
+    Jobs,
+    Watch,
+    InitConfig {
+        force: bool,
+    },
+    Rules {
+        target: String,
+    },
+    Logs {
+        selector: String,
+        tail_lines: u32,
+    },
+    Attach {
+        selector: String,
+    },
+    Kill {
+        selector: String,
+    },
+    Exec {
+        detach: bool,
+        name: String,
+        target: String,
+        env: Vec<(String, String)>,
+        argv: Vec<String>,
+    },
+}
+
+pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
+    if args.is_empty() {
+        return Ok(CliAction::Status);
+    }
+
+    let mut detach = false;
+    let mut name = String::new();
+    let mut env_pairs: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+
+    while i < args.len() {
+        let tok = &args[i];
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if !tok.starts_with('-') || tok == "-" {
+            break;
+        }
+
+        match tok.as_str() {
+            "-h" | "--help" => return Ok(CliAction::Help),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "--status" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Status);
+            }
+            "--enable" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Enable);
+            }
+            "--disable" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Disable);
+            }
+            "--daemon" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Daemon);
+            }
+            "--jobs" | "--ps" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Jobs);
+            }
+            "--watch" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                return Ok(CliAction::Watch);
+            }
+            "--init-config" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                let mut force = false;
+                for extra in &args[i + 1..] {
+                    if extra == "-f" || extra == "--force" {
+                        force = true;
+                    } else {
+                        return Err(format!(
+                            "unexpected argument {extra:?} after --init-config (allowed: --force)"
+                        ));
+                    }
+                }
+                return Ok(CliAction::InitConfig { force });
+            }
+            "--rules" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                let target = args.get(i + 1).cloned().unwrap_or_default();
+                if args.len() > i + 2 {
+                    return Err("usage: saphan --rules [@<remote>|local]".to_string());
+                }
+                return Ok(CliAction::Rules { target });
+            }
+            "--kill" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                let sel = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "usage: saphan --kill <job-id|name|all>".to_string())?;
+                return Ok(CliAction::Kill {
+                    selector: sel.clone(),
+                });
+            }
+            "--attach" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                let sel = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "usage: saphan --attach <job-id|name>".to_string())?;
+                return Ok(CliAction::Attach {
+                    selector: sel.clone(),
+                });
+            }
+            "--logs" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                let sel = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "usage: saphan --logs <job-id|name> [-n <lines>]".to_string())?
+                    .clone();
+                let mut tail_lines: u32 = 100;
+                let mut j = i + 2;
+                while j < args.len() {
+                    match args[j].as_str() {
+                        "-n" | "--lines" => {
+                            let raw = args.get(j + 1).ok_or_else(|| {
+                                "flag '-n/--lines' requires a positive line count".to_string()
+                            })?;
+                            tail_lines = raw
+                                .parse::<u32>()
+                                .map_err(|_| format!("invalid line count {raw:?} for --logs"))?;
+                            j += 2;
+                        }
+                        other => {
+                            if let Some(raw) = other.strip_prefix("--lines=") {
+                                tail_lines = raw.parse::<u32>().map_err(|_| {
+                                    format!("invalid line count {raw:?} for --logs")
+                                })?;
+                                j += 1;
+                            } else {
+                                return Err(format!("unexpected option {other:?} after --logs"));
+                            }
+                        }
+                    }
+                }
+                return Ok(CliAction::Logs {
+                    selector: sel,
+                    tail_lines,
+                });
+            }
+            "-d" | "--detach" => {
+                detach = true;
+                i += 1;
+            }
+            "--name" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "flag '--name' requires a session label".to_string())?;
+                name = val.clone();
+                i += 2;
+            }
+            "-e" | "--env" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "flag '-e/--env' requires KEY=VALUE".to_string())?;
+                env_pairs.push(parse_env_pair(raw)?);
+                i += 2;
+            }
+            other => {
+                if let Some(val) = other.strip_prefix("--rules=") {
+                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--rules")?;
+                    return Ok(CliAction::Rules {
+                        target: val.to_string(),
+                    });
+                }
+                if let Some(val) = other.strip_prefix("--kill=") {
+                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--kill")?;
+                    if val.trim().is_empty() {
+                        return Err("usage: saphan --kill <job-id|name|all>".to_string());
+                    }
+                    return Ok(CliAction::Kill {
+                        selector: val.to_string(),
+                    });
+                }
+                if let Some(val) = other.strip_prefix("--attach=") {
+                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--attach")?;
+                    if val.trim().is_empty() {
+                        return Err("usage: saphan --attach <job-id|name>".to_string());
+                    }
+                    return Ok(CliAction::Attach {
+                        selector: val.to_string(),
+                    });
+                }
+                if let Some(val) = other.strip_prefix("--name=") {
+                    if val.trim().is_empty() {
+                        return Err("flag '--name=' requires a session label".to_string());
+                    }
+                    name = val.to_string();
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = other.strip_prefix("--env=") {
+                    env_pairs.push(parse_env_pair(val)?);
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "unknown saphan flag {other:?} (use '--' before command if it starts with '-')"
+                ));
+            }
+        }
+    }
+
+    if !name.is_empty() && !detach {
+        return Err("flag '--name' requires '-d' / '--detach'".to_string());
+    }
+
+    if i >= args.len() {
+        return Err("missing command to execute (run 'saphan --help' for usage)".to_string());
+    }
+
+    let mut target = String::new();
+    if args[i].starts_with('@') {
+        target = args[i].clone();
+        i += 1;
+        if i >= args.len() {
+            return Err(format!(
+                "missing command after remote target {target:?} (example: saphan {target} ls -l)"
+            ));
+        }
+    }
+
+    let argv = args[i..].to_vec();
+    Ok(CliAction::Exec {
+        detach,
+        name,
+        target,
+        env: env_pairs,
+        argv,
+    })
+}
+
+fn ensure_no_exec_modifiers(
+    detach: bool,
+    name: &str,
+    env: &[(String, String)],
+    flag: &str,
+) -> Result<(), String> {
+    if detach || !name.is_empty() || !env.is_empty() {
+        return Err(format!(
+            "cannot combine execution modifiers (-d/--name/-e) with management flag {flag:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid -e/--env argument {raw:?} (expected KEY=VALUE)"))?;
+    if k.trim().is_empty() {
+        return Err(format!("empty variable name in -e/--env {raw:?}"));
+    }
+    Ok((k.trim().to_string(), v.to_string()))
+}
+
+pub fn run_cli(raw_args: &[String]) -> i32 {
+    install_signal_handlers();
+
+    let action = match parse_cli_args(raw_args) {
+        Ok(a) => a,
+        Err(msg) => {
+            let _ = writeln!(io::stderr(), "saphan: {msg}");
+            return 2;
+        }
+    };
+
+    let ipc_dir = std::env::var_os("SAPHAN_IPC_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_ipc_dir);
+
+    match action {
+        CliAction::Help => {
+            print_help(&mut io::stdout());
+            0
+        }
+        CliAction::Version => {
+            println!("saphan {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        CliAction::Status => run_status_cmd(&ipc_dir),
+        CliAction::Enable => run_enable_cmd(&ipc_dir),
+        CliAction::Disable => run_disable_cmd(&ipc_dir),
+        CliAction::Daemon => run_daemon_cmd(&ipc_dir),
+        CliAction::InitConfig { force } => match resolve_home_dir() {
+            Ok(home) => match init_config_file(&home.join(".saphan").join("config.toml"), force) {
+                Ok(path) => {
+                    println!("Wrote starter policy config (0600): {}", path.display());
+                    0
+                }
+                Err(msg) => {
+                    eprintln!("saphan: {msg}");
+                    1
+                }
+            },
+            Err(msg) => {
+                eprintln!("saphan: {msg}");
+                1
+            }
+        },
+        CliAction::Rules { target } => run_rules_cmd(&ipc_dir, &target),
+        CliAction::Jobs => relay_simple_request(&ipc_dir, &RequestFrame::Jobs),
+        CliAction::Logs {
+            selector,
+            tail_lines,
+        } => relay_simple_request(
+            &ipc_dir,
+            &RequestFrame::Logs {
+                selector,
+                tail_lines,
+            },
+        ),
+        CliAction::Attach { selector } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::Attach { selector })
+        }
+        CliAction::Kill { selector } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::Kill { selector })
+        }
+        CliAction::Watch => {
+            let mut out = io::stdout();
+            match watch_events(&ipc_dir, &SIGNAL_ABORT, &mut out) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("saphan: {e}");
+                    1
+                }
+            }
+        }
+        CliAction::Exec {
+            detach,
+            name,
+            target,
+            env,
+            argv,
+        } => {
+            let cwd = match std::env::current_dir() {
+                Ok(d) => d.display().to_string(),
+                Err(e) => {
+                    eprintln!("saphan: failed resolving current working directory: {e}");
+                    return 1;
+                }
+            };
+            let req = if detach {
+                RequestFrame::ExecDetach {
+                    name,
+                    target,
+                    cwd,
+                    env,
+                    argv,
+                }
+            } else {
+                RequestFrame::ExecFg {
+                    target,
+                    cwd,
+                    env,
+                    argv,
+                }
+            };
+            relay_simple_request(&ipc_dir, &req)
+        }
+    }
+}
+
+fn relay_simple_request(ipc_dir: &Path, req: &RequestFrame) -> i32 {
+    let mut out = io::stdout();
+    let mut err_out = io::stderr();
+    match execute_request(ipc_dir, req, Some(&SIGNAL_ABORT), &mut out, &mut err_out) {
+        Ok(st) => st.exit_code,
+        Err(e) => {
+            let _ = writeln!(err_out, "saphan: {e}");
+            if e.kind() == io::ErrorKind::ConnectionRefused {
+                126
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn run_status_cmd(ipc_dir: &Path) -> i32 {
+    if is_daemon_alive(ipc_dir) {
+        return relay_simple_request(ipc_dir, &RequestFrame::Status);
+    }
+    println!("status:         stopped");
+    println!("version:        {}", env!("CARGO_PKG_VERSION"));
+    println!("ipc_dir:        {}", ipc_dir.display());
+    println!("hint:           run 'saphan --enable' on your Mac to start the LaunchAgent");
+    0
+}
+
+fn run_rules_cmd(ipc_dir: &Path, target: &str) -> i32 {
+    if is_daemon_alive(ipc_dir) {
+        return relay_simple_request(
+            ipc_dir,
+            &RequestFrame::Rules {
+                target: target.to_string(),
+            },
+        );
+    }
+    let Ok(home) = resolve_home_dir() else {
+        eprintln!("saphan: daemon is stopped and HOME is unavailable");
+        return 1;
+    };
+    let policy_path = home.join(".saphan").join("config.toml");
+    match PolicyConfig::load_with_source(&policy_path, &home) {
+        Ok((pol, src)) => {
+            let mut out = io::stdout();
+            if let Err(msg) = render_policy_rules(&pol, src, &policy_path, target, &mut out) {
+                eprintln!("saphan: {msg}");
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("saphan: {e}");
+            1
+        }
+    }
+}
+
+fn run_enable_cmd(ipc_dir: &Path) -> i32 {
+    let home = match resolve_home_dir() {
+        Ok(h) => h,
+        Err(msg) => {
+            eprintln!("saphan: {msg}");
+            return 1;
+        }
+    };
+    let exe = match std::env::current_exe().and_then(fs::canonicalize) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("saphan: failed resolving executable path: {e}");
+            return 1;
+        }
+    };
+    match enable_launchd(&home, &exe, ipc_dir) {
+        Ok(plist) => {
+            println!("Enabled saphan LaunchAgent: {}", plist.display());
+            run_status_cmd(ipc_dir)
+        }
+        Err(msg) => {
+            eprintln!("saphan: {msg}");
+            1
+        }
+    }
+}
+
+fn run_disable_cmd(ipc_dir: &Path) -> i32 {
+    let home = match resolve_home_dir() {
+        Ok(h) => h,
+        Err(msg) => {
+            eprintln!("saphan: {msg}");
+            return 1;
+        }
+    };
+    match disable_launchd(&home, ipc_dir) {
+        Ok(()) => {
+            println!(
+                "Disabled saphan LaunchAgent and cleaned {}",
+                ipc_dir.display()
+            );
+            0
+        }
+        Err(msg) => {
+            eprintln!("saphan: {msg}");
+            1
+        }
+    }
+}
+
+fn run_daemon_cmd(ipc_dir: &Path) -> i32 {
+    let home = match resolve_home_dir() {
+        Ok(h) => h,
+        Err(msg) => {
+            eprintln!("saphan: {msg}");
+            return 1;
+        }
+    };
+    let cfg = DaemonConfig::standard(home, ipc_dir.to_path_buf());
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sd_poll = Arc::clone(&shutdown);
+    std::thread::spawn(move || {
+        while !SIGNAL_ABORT.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        sd_poll.store(true, Ordering::Relaxed);
+    });
+
+    match run_daemon(cfg, shutdown) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("saphan daemon error: {e}");
+            1
+        }
+    }
+}
+
+pub fn init_config_file(policy_path: &Path, force: bool) -> Result<PathBuf, String> {
+    if let Some(parent) = policy_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating {}: {e}", parent.display()))?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("failed setting 0700 on {}: {e}", parent.display()))?;
+    }
+    if fs::symlink_metadata(policy_path).is_ok() && !force {
+        return Err(format!(
+            "{} already exists (pass --force to overwrite)",
+            policy_path.display()
+        ));
+    }
+    if fs::symlink_metadata(policy_path).is_ok() {
+        fs::remove_file(policy_path)
+            .map_err(|e| format!("failed removing {}: {e}", policy_path.display()))?;
+    }
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(policy_path)
+        .map_err(|e| format!("failed creating {}: {e}", policy_path.display()))?;
+    f.write_all(PolicyConfig::default_toml().as_bytes())
+        .map_err(|e| format!("failed writing {}: {e}", policy_path.display()))?;
+    fs::set_permissions(policy_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("failed setting 0600 on {}: {e}", policy_path.display()))?;
+    Ok(policy_path.to_path_buf())
+}
+
+fn resolve_home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME environment variable is not set".to_string())
+}
+
+pub fn print_help(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        r#"saphan {} - macOS Named-Pipe Sandbox Execution Bridge
+
+USAGE:
+  saphan [-e KEY=VAL]... <cmd> [args...]                   Run on local Mac outside sandbox
+  saphan [-e KEY=VAL]... @<remote> <cmd> [args...]         Run on @<remote> over multiplexed SSH
+  saphan -d [--name <label>] [@<remote>] <cmd> [args...]   Start detached background session
+
+SESSION & MONITOR FLAGS:
+  -d, --detach                 Run command in a detached background session (survives turn exit)
+      --name <label>           Assign human-readable label to a detached session
+  -e, --env <KEY=VAL>          Pass safe environment variable override (repeatable)
+      --jobs, --ps             List active foreground jobs and detached sessions
+      --logs <id|name> [-n N]  Show buffered output from a detached session (default 100 lines)
+      --attach <id|name>       Attach live to a detached session (Ctrl+C detaches safely)
+      --kill <id|name|all>     Terminate matching job(s) or detached session(s) (-pgid)
+      --watch                  Watch live command execution & policy events (ideal for tmux)
+
+DAEMON & POLICY FLAGS:
+      --status                 Show daemon health, PID, and policy status (default with no args)
+      --rules [@<remote>]      Inspect effective allow/deny rules for all hosts or one host
+      --init-config [--force]  Write starter ~/.saphan/config.toml (mode 0600)
+      --enable                 Install and start ~/Library/LaunchAgents/com.noyzilla.saphan.plist
+      --disable                Stop active jobs, unload LaunchAgent, and remove /tmp/saphan-<uid>
+  -V, --version                Print saphan version
+  -h, --help                   Show this help text
+
+EXAMPLES:
+  saphan git push
+  saphan oops ps -a
+  saphan curl -s https://myapp.web.oops/health | jq .
+  saphan @prod-01 ls -l
+  saphan -d --name dev-api -e RUST_LOG=debug cargo run
+  saphan --logs dev-api -n 50
+  saphan --watch"#,
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn cli_parser_preserves_trailing_command_flags_and_handles_modifiers() {
+        assert_eq!(parse_cli_args(&[]).unwrap(), CliAction::Status);
+
+        assert_eq!(
+            parse_cli_args(&vec_s(&["ls", "-la"])).unwrap(),
+            CliAction::Exec {
+                detach: false,
+                name: String::new(),
+                target: String::new(),
+                env: Vec::new(),
+                argv: vec_s(&["ls", "-la"]),
+            }
+        );
+
+        assert_eq!(
+            parse_cli_args(&vec_s(&["@prod-01", "ls", "-l"])).unwrap(),
+            CliAction::Exec {
+                detach: false,
+                name: String::new(),
+                target: "@prod-01".to_string(),
+                env: Vec::new(),
+                argv: vec_s(&["ls", "-l"]),
+            }
+        );
+
+        // Trailing -d belongs to `oops up -d`, NOT saphan detach!
+        assert_eq!(
+            parse_cli_args(&vec_s(&["oops", "up", "-d"])).unwrap(),
+            CliAction::Exec {
+                detach: false,
+                name: String::new(),
+                target: String::new(),
+                env: Vec::new(),
+                argv: vec_s(&["oops", "up", "-d"]),
+            }
+        );
+
+        // Leading -d + --name + -e detaches session while preserving trailing flags
+        assert_eq!(
+            parse_cli_args(&vec_s(&[
+                "-d",
+                "--name",
+                "api",
+                "-e",
+                "RUST_LOG=debug",
+                "cargo",
+                "run",
+                "--",
+                "--port",
+                "8080"
+            ]))
+            .unwrap(),
+            CliAction::Exec {
+                detach: true,
+                name: "api".to_string(),
+                target: String::new(),
+                env: vec![("RUST_LOG".to_string(), "debug".to_string())],
+                argv: vec_s(&["cargo", "run", "--", "--port", "8080"]),
+            }
+        );
+
+        // `saphan ps aux` runs /bin/ps, whereas `saphan --ps` lists saphan jobs
+        assert_eq!(
+            parse_cli_args(&vec_s(&["ps", "aux"])).unwrap(),
+            CliAction::Exec {
+                detach: false,
+                name: String::new(),
+                target: String::new(),
+                env: Vec::new(),
+                argv: vec_s(&["ps", "aux"]),
+            }
+        );
+        assert_eq!(parse_cli_args(&vec_s(&["--ps"])).unwrap(), CliAction::Jobs);
+
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--logs", "api", "-n", "25"])).unwrap(),
+            CliAction::Logs {
+                selector: "api".to_string(),
+                tail_lines: 25,
+            }
+        );
+
+        // --name without -d must fail
+        assert!(parse_cli_args(&vec_s(&["--name", "api", "cargo", "run"])).is_err());
+        // Unknown leading flag must fail
+        assert!(parse_cli_args(&vec_s(&["--bogus", "ls"])).is_err());
+    }
+
+    #[test]
+    fn init_config_writes_0600_and_guards_overwrite() {
+        let dir =
+            std::env::temp_dir().join(format!("saphan-cli-init-{}", crate::ipc::next_job_id()));
+        let cfg_path = dir.join("config.toml");
+
+        init_config_file(&cfg_path, false).expect("first write");
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(&cfg_path).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+
+        assert!(init_config_file(&cfg_path, false).is_err());
+        assert!(init_config_file(&cfg_path, true).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

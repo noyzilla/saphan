@@ -1,0 +1,78 @@
+---
+title: "Pure Named-Pipe (mkfifo) Stream IPC, Detached Sessions & LaunchAgent"
+status: active
+owner: "daemon"
+tags: [spec, daemon, ipc, mkfifo, stream, sessions, watch, macos, launchd, pgid]
+synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/cli.md"]
+---
+
+# Spec: Pure Named-Pipe (`mkfifo`) Stream IPC, Detached Sessions & LaunchAgent [ข้อกำหนดระบบท่อสตรีม FIFO เซสชันเบื้องหลัง และ Daemon บน macOS]
+
+- **Last Verified**: 2026-12-14
+
+## Domain Vocabulary
+- **Canonical Terms**:
+  - **FIFO Runtime Dir**: The per-user `0700` runtime directory at `/tmp/saphan-<uid>/` containing `daemon.lock`, `alive.fifo`, `submit.fifo`, `jobs/<job_id>/`, and `watch/` — zero Unix sockets and zero JSON files.
+  - **Detached Session (`DetachedSession`)**: A background `-pgid` process started with `-d`/`--detach` (optional `--name <label>`) supervised across turns by the daemon with a `512 KiB` in-memory output ring buffer for `--logs` and live `--attach` streaming.
+  - **Watch Stream (`WatchSubscriber`)**: An operator FIFO at `/tmp/saphan-<uid>/watch/<watch_id>.fifo` receiving live execution and policy-rejection events for `saphan --watch`.
+- **Forbidden Synonyms**: Do not use Unix domain sockets (`AF_UNIX`), JSON request/response polling (`serde_json`), periodic `.hb` heartbeat touch loops, or global `std::env::set_var` mutations.
+
+## Ownership Matrix & Blast Radius (Swarm Contract)
+- **`write_scope`**: `src/ipc.rs`, `src/daemon.rs`, `src/launchd.rs`, `docs/specs/daemon.md`
+- **`read_only`**: `CONTEXT.md`, `ARCHITECTURE.md`, `docs/specs/policy.md`, `src/policy.rs`, `src/ssh.rs`
+- **Inbound Callers**: `src/cli.rs` (`is_daemon_alive`, `execute_request`, `watch_events`, `run_daemon`, `enable_launchd`, `disable_launchd`).
+- **Outbound Dependencies**: Rust standard library (`std::process::Command`, `std::os::unix::process::CommandExt`, `std::thread`, `std::fs`, `std::collections::VecDeque`), `libc` (`mkfifo`, `open`, `poll`, `flock`, `kill`, `geteuid`, `O_NONBLOCK`, `POLLHUP`, `ENXIO`, `SIGTERM`, `SIGKILL`), OpenSSH (`ssh`), macOS `launchctl`.
+- **`interface_contract`**: `/tmp/saphan-<uid>/` FIFO & binary-frame protocol (`RequestFrame`, `StatusFrame`, `Opcode`), `run_daemon`, `execute_request`, `watch_events`, and `com.noyzilla.saphan` LaunchAgent lifecycle.
+- **`verify_cmd`**: `cargo test ipc daemon launchd`
+
+## Scope & Domain Rules
+- **Purpose**: Bridges structured requests, real-time separated `stdout`/`stderr` byte streams, detachable `tmux`-style background sessions, and live operator `--watch` feeds across `/tmp/saphan-<uid>/` using kernel Named Pipes (`mkfifo`) with zero `socket()` syscalls, `0%` idle CPU, and zombie-free `-pgid` reaping.
+- **Invariants**:
+  - **Runtime Directory & FIFO Integrity (`/tmp/saphan-<uid>/`)**:
+    - Verified via `symlink_metadata` before daemon startup and every client request: real directory (never a symlink), owned by `geteuid()`, mode `0700` (`mode & 0o077 == 0`).
+    - Single-instance lock via `flock(LOCK_EX | LOCK_NB)` on `daemon.lock` (`0600`).
+    - Liveness probe via `alive.fifo` (`0600`): daemon holds `alive.fifo` open with `O_RDONLY | O_NONBLOCK`. Clients probe liveness with `open("alive.fifo", O_WRONLY | O_NONBLOCK)` — returning `true` immediately on open, or `false` on `ENXIO`/`ENOENT` (zero stale PID files).
+    - Wakeup queue via `submit.fifo` (`0600`): daemon opens `submit.fifo` with `O_RDWR` and blocks at `0%` idle CPU on `read()`. Clients write `<job_id>\n` (`<= 48` bytes `< PIPE_BUF` `512` bytes, guaranteeing atomic non-interleaved POSIX FIFO writes).
+  - **Deadlock-Free Per-Job FIFO Handshake (`jobs/<job_id>/`, mode `0700`)**:
+    - Client creates `jobs/<job_id>/`, atomically writes `req.bin` (`0600`), creates `out.fifo`, `err.fifo`, and `ctl.fifo` (`0600`), and opens all three read ends with `O_RDONLY | O_NONBLOCK` **before** writing `<job_id>\n` to `submit.fifo`.
+    - Client uses `libc::poll` across `out.fifo`, `err.fifo`, and `ctl.fifo` concurrently to stream `out.fifo` -> `stdout`, `err.fifo` -> `stderr`, and read the final `StatusFrame` from `ctl.fifo`, removing `jobs/<job_id>/` on return.
+    - Because client read ends are already open when `<job_id>\n` arrives, daemon `open(..., O_WRONLY | O_NONBLOCK)` on `out.fifo`, `err.fifo`, and `ctl.fifo` succeeds immediately without blocking the accept loop.
+  - **Zero-Copy Foreground Streaming & Instant `POLLHUP` Disconnect Reaper**:
+    - For `Opcode::ExecFg`, daemon passes `out.fifo` and `err.fifo` write-fds directly to `Command::stdout` and `Command::stderr` (`Stdio::from(File)`), streaming bytes directly through kernel pipe buffers with zero disk writes.
+    - Daemon holds `ctl.fifo` write-fd open while waiting for child exit, timeout, cancel signal, or `poll(ctl_wfd, POLLHUP | POLLERR)`. If the foreground client dies or receives `Ctrl+C`, `ctl.fifo` raises `POLLHUP` immediately and the daemon terminates `-pgid`.
+  - **`tmux`-Style Detached Background Sessions (`Opcode::ExecDetach`, `Logs`, `Attach`, `Kill`)**:
+    - `Opcode::ExecDetach` validates the command against `~/.saphan/config.toml` (enforcing unique `--name <label>` among running detached sessions if supplied), spawns the child with `process_group(0)` and internal OS pipes, writes the assigned `<job_id>` (and name) to `out.fifo` + `StatusFrame(exit_code = 0)`, and keeps supervising the child in the background up to `detached_timeout` (default `2h`).
+    - Background reader threads capture child `stdout`/`stderr` into a bounded `512 KiB` ring buffer (`VecDeque<u8>`) and fan out live chunks to any attached `Opcode::Attach` viewers (`out.fifo`). Retained finished session buffers stay inspectable via `--logs` (up to `32` recent finished sessions) before eviction.
+    - Pressing `Ctrl+C` during `saphan --attach <id|name>` triggers `POLLHUP` on the viewer's `ctl.fifo` and detaches ONLY that viewer without killing the background session; `saphan --kill <id|name|all>` (or `--disable`) terminates the session's `-pgid`.
+  - **Thread-Safe Environment & `-pgid` Anti-Zombie Reaper**:
+    - Worker threads never call `std::env::set_var`. Executables resolve explicitly against a deterministic host `PATH` (`/opt/homebrew/bin`, `/opt/homebrew/opt/rustup/bin`, `~/.cargo/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) with `Stdin::null()`, `GIT_TERMINAL_PROMPT=0`, `SAPHAN_INTERNAL=1`, and validated `-e KEY=VAL` pairs.
+    - Termination always signals `-pgid` (`SIGTERM` -> `3s` grace -> `SIGKILL`) followed by `child.wait()` so zero `<defunct>` zombies remain.
+  - **Live Operator Monitor (`watch/<watch_id>.fifo`)**:
+    - `saphan --watch` creates `watch/<watch_id>.fifo` (`0600`, opened `O_RDONLY | O_NONBLOCK`, then switched to blocking read) and prints live timestamped daemon events (`SUBMIT`, `DENY`, `START`, `DETACH`, `EXIT`, `KILL`) until `Ctrl+C`, cleaning up its FIFO on exit; daemon writes with `O_WRONLY | O_NONBLOCK` and prunes stale `ENXIO` watcher FIFOs automatically.
+
+## State Machine / Flow
+- **Foreground Job**: `Submitted` (`req.bin` + open read FIFOs + `<job_id>\n`) -> `Validating` (TOML policy check; denied -> write error to `err.fifo` + `StatusFrame(126)`) -> `Running` (`process_group(0)`, direct `out.fifo`/`err.fifo` fds, `ctl.fifo` `POLLHUP` watch) -> `Terminating` (`-pgid` `SIGTERM` -> `3s` -> `SIGKILL` -> `wait()`) -> `Done` (`StatusFrame` on `ctl.fifo`).
+- **Detached Session**: `Submitted` -> `Validating` -> `DetachedRunning` (ring buffer + live attach fan-out; caller receives session ID and exits `0`) -> `Completed` | `TimedOut` | `Killed` (ring buffer retained for `--logs`).
+
+## Interface & Data Contracts (Data-First — Lock Before Coding)
+
+### Binary Frame Format (`src/ipc.rs`, Little-Endian, Zero JSON)
+- **Primitives**: `u8`, `u32` (LE), `i32` (LE), `str`/`bytes` encoded as `[u32 byte_len][utf8_bytes]`, `Vec<T>` encoded as `[u32 count][items...]`.
+- **`req.bin` (`RequestFrame`)**:
+  - Magic: `b"SAPH"` (`4` bytes) + Version: `1u8` + `Opcode` (`u8`):
+    - `0x01` `ExecFg { target: String, cwd: String, env: Vec<(String, String)>, argv: Vec<String> }`
+    - `0x02` `ExecDetach { name: String, target: String, cwd: String, env: Vec<(String, String)>, argv: Vec<String> }`
+    - `0x03` `Status`
+    - `0x04` `Rules { target: String }`
+    - `0x05` `Jobs`
+    - `0x06` `Logs { selector: String, tail_lines: u32 }`
+    - `0x07` `Attach { selector: String }`
+    - `0x08` `Kill { selector: String }`
+- **`ctl.fifo` (`StatusFrame`)**:
+  - Magic: `b"SRES"` (`4` bytes) + `exit_code: i32` + `status_tag: u8` (`0=Ok`, `1=Rejected`, `2=TimedOut`, `3=Killed`, `4=Failed`) + `message: String`.
+- **Exit Codes**: `126` policy/cwd/env/target rejection; `127` executable not found; `130` client interrupted; `137` timeout, kill, or client-disconnect termination.
+
+## Acceptance & Verification
+- **Happy Path**: Concurrent `ExecFg` calls stream separated `stdout` and `stderr` with zero disk output files and exact exit codes; `ExecDetach` survives client exit, streams backlog + live output to `Attach`, and stops cleanly on `Kill`; `alive.fifo` returns `false` (`ENXIO`) immediately after daemon stop.
+- **Edge / Error Path**: Client crash/drop mid-`ExecFg` triggers `POLLHUP` on `ctl.fifo` and reaps the child + background `sleep` grandchildren via `-pgid` within `< 3.5s` leaving zero survivors (`ESRCH`); `Ctrl+C` during `Attach` leaves the detached session alive.
+- **Automated Command**: Run `cargo test ipc daemon launchd`; MUST exit `0`.

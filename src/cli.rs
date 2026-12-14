@@ -10,6 +10,8 @@ use crate::ipc::{default_ipc_dir, execute_request, is_daemon_alive, watch_events
 use crate::launchd::{disable_launchd, enable_launchd};
 use crate::policy::PolicyConfig;
 
+pub const EMBEDDED_GEMINI_SKILL: &str = include_str!("../docs/howto/gemini-skill/SKILL.md");
+
 static SIGNAL_ABORT: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_sig: libc::c_int) {
@@ -31,6 +33,7 @@ pub fn install_signal_handlers() {
 pub enum CliAction {
     Help,
     Version,
+    Skill,
     Status,
     Enable,
     Disable,
@@ -88,6 +91,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         match tok.as_str() {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
+            "--skill" => {
+                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                if args.len() > i + 1 {
+                    return Err("usage: saphan --skill".to_string());
+                }
+                return Ok(CliAction::Skill);
+            }
             "--status" => {
                 ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
                 return Ok(CliAction::Status);
@@ -353,6 +363,11 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
         }
         CliAction::Version => {
             println!("saphan {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        CliAction::Skill => {
+            print!("{EMBEDDED_GEMINI_SKILL}");
+            let _ = io::stdout().flush();
             0
         }
         CliAction::Status => run_status_cmd(&ipc_dir),
@@ -774,6 +789,7 @@ DAEMON & POLICY FLAGS:
       --status                       Show daemon health, PID, and policy status (default with no args)
       --rules [@<remote>]            Inspect effective allow/deny rules for all hosts or one host
       --init-config [--force]        Write starter ~/.saphan/config.toml (mode 0600)
+      --skill                        Print embedded Gemini App SKILL.md (offline, no repo clone needed)
       --enable                       Install and start ~/Library/LaunchAgents/com.noyzilla.saphan.plist
       --disable                      Stop active jobs, unload LaunchAgent, and remove /tmp/saphan-<uid>
   -V, --version                      Print saphan version
@@ -803,6 +819,11 @@ mod tests {
     #[test]
     fn cli_parser_preserves_trailing_command_flags_and_handles_modifiers() {
         assert_eq!(parse_cli_args(&[]).unwrap(), CliAction::Status);
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--skill"])).unwrap(),
+            CliAction::Skill
+        );
+        assert!(EMBEDDED_GEMINI_SKILL.contains("name: saphan"));
 
         assert_eq!(
             parse_cli_args(&vec_s(&["ls", "-la"])).unwrap(),

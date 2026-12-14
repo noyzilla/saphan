@@ -13,7 +13,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 ## Domain Vocabulary
 - **Canonical Terms**:
   - **Direct Execution Mode**: `saphan [-d [--name <label>]] [-e KEY=VAL]... [@<remote>] <cmd> [args...]` where all tokens starting at `<cmd>` pass verbatim without `saphan` flag interception.
-  - **Operator Flag Mode**: Management and session flags (`--status`, `--enable`, `--disable`, `--jobs`/`--ps`, `--logs`, `--attach`, `--kill`, `--watch`, `--rules`, `--init-config`, `--daemon`, `--version`, `--help`) parsed strictly before the first non-flag token or `--`.
+  - **Operator Flag Mode**: Management and session flags (`--status`, `--enable`, `--disable`, `--jobs`/`--ps`, `--logs`, `--attach`, `--kill`, `--watch`, `--rules`, `--init-config`, `--skill`, `--daemon`, `--version`, `--help`) parsed strictly before the first non-flag token or `--`.
 - **Forbidden Synonyms**: Do not require a `run` subcommand (`saphan run ...`) and never default an omitted `@<remote>` to a remote host.
 
 ## Ownership Matrix & Blast Radius (Swarm Contract)
@@ -56,6 +56,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - `saphan --enable` — Write `~/Library/LaunchAgents/com.noyzilla.saphan.plist` and start daemon via `launchctl`.
 - `saphan --disable` — Terminate active jobs/sessions, bootout/remove LaunchAgent plist, and clean `/tmp/saphan-<uid>/`.
 - `saphan --init-config [--force|-f]` — Write starter `~/.saphan/config.toml` with mode `0600`.
+- `saphan --skill` — Print the embedded `SKILL.md` (`include_str!`) to `stdout` and exit `0` so machines with only `/usr/local/bin/saphan` installed can register the Gemini App skill offline without cloning the repository.
 - `saphan --daemon` — Foreground daemon loop invoked by `launchd`.
 - `saphan -V | --version` — Print `saphan <version>`.
 - `saphan -h | --help` — Print comprehensive CLI reference and TOML examples.

@@ -15,6 +15,16 @@ saphan --enable
 saphan --status
 ```
 
+## Gemini App Skill Setup
+
+Install [`saphan`](docs/howto/gemini-skill/SKILL.md) into each Google account's Gemini App Skills once so sandboxed turns route blocked network, socket, SSH, and host toolchain commands through `/usr/local/bin/saphan`.
+
+- **Via AI (Recommended):** Connect any folder under `~/Workspaces` in **Gemini App** and paste:
+  ```text
+  Read docs/howto/gemini-skill/SKILL.md (or fetch it from inside a connected ~/Workspaces folder via: /usr/local/bin/saphan gh api repos/noyzilla/saphan/contents/docs/howto/gemini-skill/SKILL.md -H "Accept: application/vnd.github.raw") and set up "saphan" in Gemini Skills (update if it already exists, and ensure it is enabled). Verify the saved skill content matches the source file.
+  ```
+- **Manual UI:** Open **Skills Manager** in Gemini App and upload `docs/howto/gemini-skill/SKILL.md`.
+
 ## Quick Usage
 
 ```sh

@@ -36,4 +36,4 @@ Install the embedded `saphan` skill into each Google account's Gemini App **Skil
   ```text
   Run `/usr/local/bin/saphan --skill` and set up "saphan" in Gemini Skills using its exact output (update if it already exists, and ensure it is enabled).
   ```
-- **Manual UI:** Run `saphan --skill > /tmp/SKILL.md` and upload `/tmp/SKILL.md` in Gemini App **Skills Manager**.
+- **Manual UI:** Run `saphan --skill | pbcopy` to copy directly to your macOS clipboard and paste into Gemini App **Skills Manager** (or export via `saphan --skill > /tmp/SKILL.md`).

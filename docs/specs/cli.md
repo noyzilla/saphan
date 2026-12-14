@@ -30,7 +30,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
   - **Stop-at-First-Positional Parsing**:
     - Leading flags beginning with `-` are interpreted by `saphan` ONLY before the first positional token (`@<remote>` or `<cmd>`) or `--`.
     - Once `<cmd>` is reached (or after `@<remote>`), every remaining argument (such as `-l`, `-i`, `-d`, `-f`, `--force`, `--help`) belongs strictly to `<cmd>`.
-    - Execution modifiers `-d`/`--detach`, `--name <label>` (valid with `-d`), and repeatable `-e KEY=VAL`/`--env KEY=VAL` may appear before `@<remote>` / `<cmd>`.
+    - Execution modifiers `-d`/`--detach`, `--name <label>` (valid with `-d`), `-t`/`--timeout <dur>`, `-C`/`--cwd`/`--pwd <dir>`, and repeatable `-e KEY=VAL`/`--env KEY=VAL` may appear before `@<remote>` / `<cmd>`.
     - Unknown leading flags before `<cmd>` fail fast with exit code `2` and a usage hint.
   - **Default Local Target Guarantee**: Omitting `@<remote>` (`saphan ls -l`, `saphan oops ps -a`) ALWAYS sets `target = ""` (`hosts.local` on the workstation Mac) and never routes to any remote server.
   - **Daemon-Backed `--status`, `--rules`, `--jobs`, `--logs`, `--attach`, `--kill`**:
@@ -38,14 +38,16 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
     - `saphan --jobs -f` (`--follow`, or `--ps -f` / `--ps --follow`) runs a client-side `1s` live refresh loop over `RequestFrame::Jobs`: on an interactive TTY (`isatty(STDOUT_FILENO)`), it redraws the table flicker-free in place using ANSI cursor-home and line-clear sequences (`\x1b[H`, `\x1b[K`, `\x1b[J`) with a live header timestamp, automatically surviving daemon restarts (`[daemon stopped — waiting for saphan --enable...]`) and exiting `0` within `50ms` on `Ctrl+C` without killing active jobs; on non-TTY stdout, it prints plain timestamped snapshots without ANSI cursor escapes.
     - `saphan --logs` accepts `<id|name>`, `-n <lines>` / `--lines=<lines>` (default `100`, `0` = full buffer), and `-f` / `--follow` in any order after `--logs`. With `-f`/`--follow`, it dispatches `RequestFrame::LogsFollow` to stream the last `N` buffered lines followed by live output until the session exits or `Ctrl+C` detaches the viewer safely.
     - When the daemon is stopped, `--status` reports `stopped` (exit `0`) and `--rules` falls back to loading `~/.saphan/config.toml` directly on the host when accessible.
-  - **Gemini App Skill (`docs/howto/gemini-skill/SKILL.md`)**: Concise skill designed for Gemini App Skills Manager instructing sandboxed turns to route socket/network/SSH/build commands (`git push/pull/fetch`, `gh`, `curl`, `ssh`, `cargo`, `oops`, detached dev servers `-d --name`, and `@<remote>`) through `saphan` with `RequiresNetworkAccess: false`, and pointing to `$HOME/.gemini/skills/oops/SKILL.md` when working on `oops`/`oopsbox` stacks.
+  - **Gemini App Skill (`docs/howto/gemini-skill/SKILL.md`)**: Concise portable skill designed for Gemini App Skills Manager instructing sandboxed macOS turns to route host toolchain/build/test/script/network/SSH commands (`go`, `cargo`, `npm`, `pnpm`, `bun`, `python`, `uv`, `make`, `bash`/`sh` scripts, `git`, `gh`, `curl`, `ssh`, `oops`, detached sessions `-d --name`, and `@<remote>`) through `saphan` with `RequiresNetworkAccess: false`, explicit workspace `Cwd` in `allowed_dirs`, interpreter invocation for repo scripts (no `./scripts/...`), and pre-command `--timeout` / `--cwd` overrides.
 
 ## Interface & Data Contracts (Data-First — Lock Before Coding)
 
 ### CLI Grammar (`saphan`)
-- `saphan [-e KEY=VAL]... <cmd> [args...]` — Foreground execution on `hosts.local` (streams `stdout` & `stderr` separately, relays exit code).
-- `saphan [-e KEY=VAL]... @<remote> <cmd> [args...]` — Foreground execution on `hosts.<remote>` over multiplexed SSH.
-- `saphan -d [--name <label>] [-e KEY=VAL]... [@<remote>] <cmd> [args...]` — Start a `tmux`-style detached background session in the daemon and print `<job_id>` (`<label>`).
+- `saphan [-t <dur>] [-C <dir>] [-e KEY=VAL]... <cmd> [args...]` — Foreground execution on `hosts.local` (streams `stdout` & `stderr` separately, relays exit code).
+- `saphan [-t <dur>] [-C <dir>] [-e KEY=VAL]... @<remote> <cmd> [args...]` — Foreground execution on `hosts.<remote>` over multiplexed SSH.
+- `saphan -d [--name <label>] [-t <dur>] [-C <dir>] [-e KEY=VAL]... [@<remote>] <cmd> [args...]` — Start a `tmux`-style detached background session in the daemon and print `<job_id>` (`<label>`).
+  - `-t, --timeout <dur>` (or `--timeout=<dur>`): Override command timeout (`30s`, `10m`, `6h`, or `0` for unlimited when permitted by policy `max`/`detached_max`).
+  - `-C, --cwd, --pwd <dir>` (or `--cwd=<dir>`, `--pwd=<dir>`): Override working directory instead of `current_dir()` (validated against policy `allowed_dirs`).
 - `saphan --logs [-f|--follow] [-n <lines>] <id|name>` (flags accepted before or after `<id|name>`) — Print buffered output from a running or recently finished detached session (default `100` lines), optionally following live output like `tail -n N -f` (`Ctrl+C` detaches without killing the session).
 - `saphan --attach <id|name>` — Stream full `512 KiB` buffered backlog + live output of a running detached session (`Ctrl+C` detaches without killing the session).
 - `saphan --jobs [-f|--follow]` (alias `--ps [-f|--follow]`) — List active foreground jobs and detached sessions (`JOB ID`, `NAME`, `MODE`, `PID`, `TARGET`, `STATE`, `ELAPSED`, `COMMAND`), or refresh the table live in place every `1s` when `-f`/`--follow` is passed.

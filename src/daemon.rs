@@ -392,6 +392,7 @@ fn handle_job(
         RequestFrame::ExecFg {
             target,
             cwd,
+            timeout,
             env,
             argv,
         } => handle_exec_fg(
@@ -401,6 +402,7 @@ fn handle_job(
             job_id,
             &target,
             Path::new(&cwd),
+            &timeout,
             &env,
             &argv,
             out_w,
@@ -411,6 +413,7 @@ fn handle_job(
             name,
             target,
             cwd,
+            timeout,
             env,
             argv,
         } => handle_exec_detach(
@@ -421,6 +424,7 @@ fn handle_job(
             &name,
             &target,
             Path::new(&cwd),
+            &timeout,
             &env,
             &argv,
             out_w,
@@ -461,6 +465,7 @@ fn handle_exec_fg(
     job_id: &str,
     target: &str,
     cwd: &Path,
+    timeout_override: &str,
     env: &[(String, String)],
     argv: &[String],
     out_w: File,
@@ -476,7 +481,7 @@ fn handle_exec_fg(
     };
     let cmd_preview = argv.join(" ");
 
-    let decision = match load_and_evaluate(cfg, target, cwd, env, argv) {
+    let decision = match load_and_evaluate(cfg, target, cwd, env, argv, timeout_override, false) {
         Ok(d) => d,
         Err(msg) => {
             broadcast_watch(
@@ -555,7 +560,7 @@ fn handle_exec_fg(
         &format!("START  {target_label} [fg:{job_id} pid={pid}] $ {cmd_preview}"),
     );
 
-    let deadline = started_at + decision.timeout;
+    let deadline = decision.timeout.map(|d| started_at + d);
     let mut final_tag = StatusTag::Ok;
     let mut final_msg = String::new();
     let mut last_ping = Instant::now();
@@ -580,10 +585,13 @@ fn handle_exec_fg(
             break 137;
         }
 
-        if Instant::now() >= deadline {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
             terminate_process_group(&mut child, pgid);
             final_tag = StatusTag::TimedOut;
-            final_msg = format!("command timed out after {:?}", decision.timeout);
+            final_msg = format!(
+                "command timed out after {:?}",
+                decision.timeout.unwrap_or_default()
+            );
             break 137;
         }
 
@@ -632,6 +640,7 @@ fn handle_exec_detach(
     name: &str,
     target: &str,
     cwd: &Path,
+    timeout_override: &str,
     env: &[(String, String)],
     argv: &[String],
     mut out_w: File,
@@ -688,7 +697,7 @@ fn handle_exec_detach(
     };
     let cmd_preview = argv.join(" ");
 
-    let decision = match load_and_evaluate(cfg, target, cwd, env, argv) {
+    let decision = match load_and_evaluate(cfg, target, cwd, env, argv, timeout_override, true) {
         Ok(d) => d,
         Err(msg) => {
             broadcast_watch(
@@ -788,7 +797,7 @@ fn handle_exec_detach(
     let max_dur = decision.detached_timeout;
 
     thread::spawn(move || {
-        let deadline = started_at + max_dur;
+        let deadline = max_dur.map(|d| started_at + d);
         let (code, label) = loop {
             match child.try_wait() {
                 Ok(Some(st)) => break (exit_status_code(st), "exited"),
@@ -799,7 +808,7 @@ fn handle_exec_detach(
                 terminate_process_group(&mut child, pgid);
                 break (137, "killed");
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 terminate_process_group(&mut child, pgid);
                 break (137, "timed_out");
             }
@@ -1326,10 +1335,13 @@ fn load_and_evaluate(
     cwd: &Path,
     env: &[(String, String)],
     argv: &[String],
+    timeout_override: &str,
+    is_detached: bool,
 ) -> Result<EvalDecision, String> {
     let (pol, _src) = PolicyConfig::load_with_source(&cfg.policy_path, &cfg.home_dir)
         .map_err(|e| e.to_string())?;
-    pol.evaluate(target, cwd, env, argv, &cfg.home_dir)
+    let ovr = (!timeout_override.trim().is_empty()).then_some(timeout_override);
+    pol.evaluate_with_timeout(target, cwd, env, argv, &cfg.home_dir, ovr, is_detached)
         .map_err(|e| e.to_string())
 }
 
@@ -1547,6 +1559,7 @@ allow = [
             &RequestFrame::ExecFg {
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
                 env: vec![("DEMO_VAR".to_string(), "ok42".to_string())],
                 argv: vec![
                     "sh".to_string(),
@@ -1573,6 +1586,7 @@ allow = [
                 name: "bg-worker".to_string(),
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
                 env: Vec::new(),
                 argv: vec![
                     "sh".to_string(),
@@ -1628,6 +1642,7 @@ allow = [
                 name: "follow-worker".to_string(),
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
                 env: Vec::new(),
                 argv: vec![
                     "sh".to_string(),
@@ -1694,6 +1709,7 @@ allow = [
             &RequestFrame::ExecFg {
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
                 env: Vec::new(),
                 argv: vec!["saphan-sleeper".to_string()],
             },

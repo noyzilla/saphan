@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQ_MAGIC: &[u8; 4] = b"SAPH";
 const RES_MAGIC: &[u8; 4] = b"SRES";
-const PROTO_VERSION: u8 = 1;
+const PROTO_VERSION: u8 = 2;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_VEC_ITEMS: usize = 4096;
 
@@ -23,6 +23,7 @@ pub enum RequestFrame {
     ExecFg {
         target: String,
         cwd: String,
+        timeout: String,
         env: Vec<(String, String)>,
         argv: Vec<String>,
     },
@@ -30,6 +31,7 @@ pub enum RequestFrame {
         name: String,
         target: String,
         cwd: String,
+        timeout: String,
         env: Vec<(String, String)>,
         argv: Vec<String>,
     },
@@ -96,12 +98,14 @@ impl RequestFrame {
             Self::ExecFg {
                 target,
                 cwd,
+                timeout,
                 env,
                 argv,
             } => {
                 buf.push(0x01);
                 put_str(&mut buf, target);
                 put_str(&mut buf, cwd);
+                put_str(&mut buf, timeout);
                 put_pairs(&mut buf, env);
                 put_vec_str(&mut buf, argv);
             }
@@ -109,6 +113,7 @@ impl RequestFrame {
                 name,
                 target,
                 cwd,
+                timeout,
                 env,
                 argv,
             } => {
@@ -116,6 +121,7 @@ impl RequestFrame {
                 put_str(&mut buf, name);
                 put_str(&mut buf, target);
                 put_str(&mut buf, cwd);
+                put_str(&mut buf, timeout);
                 put_pairs(&mut buf, env);
                 put_vec_str(&mut buf, argv);
             }
@@ -182,11 +188,13 @@ impl RequestFrame {
             0x01 => {
                 let target = read_str(&mut cur)?;
                 let cwd = read_str(&mut cur)?;
+                let timeout = read_str(&mut cur)?;
                 let env = read_pairs(&mut cur)?;
                 let argv = read_vec_str(&mut cur)?;
                 Ok(Self::ExecFg {
                     target,
                     cwd,
+                    timeout,
                     env,
                     argv,
                 })
@@ -195,12 +203,14 @@ impl RequestFrame {
                 let name = read_str(&mut cur)?;
                 let target = read_str(&mut cur)?;
                 let cwd = read_str(&mut cur)?;
+                let timeout = read_str(&mut cur)?;
                 let env = read_pairs(&mut cur)?;
                 let argv = read_vec_str(&mut cur)?;
                 Ok(Self::ExecDetach {
                     name,
                     target,
                     cwd,
+                    timeout,
                     env,
                     argv,
                 })
@@ -890,6 +900,7 @@ mod tests {
             RequestFrame::ExecFg {
                 target: "@prod-01".to_string(),
                 cwd: "/Users/demo/Workspaces/app".to_string(),
+                timeout: "30s".to_string(),
                 env: vec![("RUST_LOG".to_string(), "debug".to_string())],
                 argv: vec!["ls".to_string(), "-la".to_string(), "a b\nc".to_string()],
             },
@@ -897,6 +908,7 @@ mod tests {
                 name: "dev-api".to_string(),
                 target: String::new(),
                 cwd: "/tmp".to_string(),
+                timeout: "0".to_string(),
                 env: Vec::new(),
                 argv: vec!["cargo".to_string(), "run".to_string()],
             },

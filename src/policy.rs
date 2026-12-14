@@ -30,6 +30,7 @@ pub enum PolicyError {
     CommandDenied(String),
     FlagDenied(String),
     UrlTargetDenied(String),
+    TimeoutDenied(String),
 }
 
 impl fmt::Display for PolicyError {
@@ -48,7 +49,8 @@ impl fmt::Display for PolicyError {
             | Self::TargetDenied(m)
             | Self::CommandDenied(m)
             | Self::FlagDenied(m)
-            | Self::UrlTargetDenied(m) => f.write_str(m),
+            | Self::UrlTargetDenied(m)
+            | Self::TimeoutDenied(m) => f.write_str(m),
         }
     }
 }
@@ -181,8 +183,8 @@ pub struct EvalDecision {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
     pub cwd: PathBuf,
-    pub timeout: Duration,
-    pub detached_timeout: Duration,
+    pub timeout: Option<Duration>,
+    pub detached_timeout: Option<Duration>,
     pub matched_rule: String,
 }
 
@@ -532,6 +534,20 @@ allow = [
         argv: &[String],
         home_dir: &Path,
     ) -> Result<EvalDecision, PolicyError> {
+        self.evaluate_with_timeout(target, cwd, env_overrides, argv, home_dir, None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_timeout(
+        &self,
+        target: &str,
+        cwd: &Path,
+        env_overrides: &[(String, String)],
+        argv: &[String],
+        home_dir: &Path,
+        timeout_override: Option<&str>,
+        is_detached: bool,
+    ) -> Result<EvalDecision, PolicyError> {
         let first = argv
             .first()
             .map(|s| s.trim())
@@ -540,7 +556,7 @@ allow = [
 
         if first.contains('/') && !Path::new(first).is_absolute() {
             return Err(PolicyError::CommandDenied(format!(
-                "relative executable path {first:?} is not permitted"
+                "relative executable path {first:?} is not permitted (invoke via an interpreter such as 'bash {first}' or 'sh {first}')"
             )));
         }
         let prog_name = Path::new(first)
@@ -663,13 +679,12 @@ allow = [
             final_args = normalize_oops_non_interactive_args(&final_args)?;
         }
 
-        let timeout = resolve_timeout(rule.timeout.as_deref(), &self.timeout);
-        let detached_max = parse_human_duration(&self.timeout.detached_max)
-            .unwrap_or(DEFAULT_DETACHED_MAX_TIMEOUT);
-        let detached_timeout = match rule.timeout.as_deref().and_then(parse_human_duration) {
-            Some(d) => d.min(detached_max),
-            None => detached_max,
-        };
+        let (timeout, detached_timeout) = resolve_effective_timeouts(
+            rule.timeout.as_deref(),
+            &self.timeout,
+            timeout_override,
+            is_detached,
+        )?;
 
         Ok(EvalDecision {
             target: clean_target,
@@ -790,11 +805,81 @@ pub fn parse_human_duration(raw: &str) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-fn resolve_timeout(rule_timeout: Option<&str>, cfg: &TimeoutConfig) -> Duration {
-    let def = parse_human_duration(&cfg.default).unwrap_or(DEFAULT_TIMEOUT);
-    let max = parse_human_duration(&cfg.max).unwrap_or(DEFAULT_MAX_TIMEOUT);
-    let chosen = rule_timeout.and_then(parse_human_duration).unwrap_or(def);
-    chosen.min(max)
+pub fn parse_timeout_spec(raw: &str) -> Result<Option<Duration>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty timeout value".to_string());
+    }
+    if s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("unlimited")
+        || s.eq_ignore_ascii_case("0ms")
+        || s.eq_ignore_ascii_case("0s")
+        || s.eq_ignore_ascii_case("0m")
+        || s.eq_ignore_ascii_case("0h")
+    {
+        return Ok(None);
+    }
+    parse_human_duration(s).map(Some).ok_or_else(|| {
+        format!("invalid timeout {raw:?} (use e.g. 30s, 10m, 6h, or 0 for unlimited)")
+    })
+}
+
+fn cap_duration(chosen: Option<Duration>, ceiling: Option<Duration>) -> Option<Duration> {
+    match (chosen, ceiling) {
+        (Some(c), Some(m)) => Some(c.min(m)),
+        (Some(c), None) => Some(c),
+        (None, Some(m)) => Some(m),
+        (None, None) => None,
+    }
+}
+
+fn resolve_effective_timeouts(
+    rule_timeout: Option<&str>,
+    cfg: &TimeoutConfig,
+    timeout_override: Option<&str>,
+    is_detached: bool,
+) -> Result<(Option<Duration>, Option<Duration>), PolicyError> {
+    let fg_def = parse_timeout_spec(&cfg.default).unwrap_or(Some(DEFAULT_TIMEOUT));
+    let fg_max = parse_timeout_spec(&cfg.max).unwrap_or(Some(DEFAULT_MAX_TIMEOUT));
+    let bg_max =
+        parse_timeout_spec(&cfg.detached_max).unwrap_or(Some(DEFAULT_DETACHED_MAX_TIMEOUT));
+
+    let rule_spec = rule_timeout.and_then(|r| parse_timeout_spec(r).ok());
+    let mut fg = cap_duration(rule_spec.unwrap_or(fg_def), fg_max);
+    let mut bg = match rule_spec {
+        Some(r) => cap_duration(r, bg_max),
+        None => bg_max,
+    };
+
+    if let Some(raw_ovr) = timeout_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let req = parse_timeout_spec(raw_ovr).map_err(PolicyError::TimeoutDenied)?;
+        let (ceiling, ceiling_key, ceiling_raw) = if is_detached {
+            (bg_max, "detached_max", cfg.detached_max.trim())
+        } else {
+            (fg_max, "max", cfg.max.trim())
+        };
+        match (req, ceiling) {
+            (None, Some(_)) => {
+                return Err(PolicyError::TimeoutDenied(format!(
+                    "--timeout={raw_ovr} (unlimited) exceeds policy {ceiling_key}={ceiling_raw:?} (set {ceiling_key} = \"0\" in ~/.saphan/config.toml to allow)"
+                )));
+            }
+            (Some(r), Some(cap)) if r > cap => {
+                return Err(PolicyError::TimeoutDenied(format!(
+                    "--timeout={raw_ovr} exceeds policy {ceiling_key}={ceiling_raw:?} (increase {ceiling_key} or set {ceiling_key} = \"0\" in ~/.saphan/config.toml)"
+                )));
+            }
+            _ => {}
+        }
+        if is_detached {
+            bg = req;
+        } else {
+            fg = req;
+        }
+    }
+
+    Ok((fg, bg))
 }
 
 fn builtin_local_host() -> HostRuleSet {
@@ -1037,9 +1122,15 @@ fn validate_working_dir(
         }
     }
 
+    let allowed_disp: Vec<String> = allowed_dirs
+        .iter()
+        .map(|d| expand_tilde(d, home_dir))
+        .filter(|d| !d.is_empty())
+        .collect();
     Err(PolicyError::WorkDirDenied(format!(
-        "working directory {} is outside policy allowed_dirs",
-        canon_cwd.display()
+        "working directory {} is outside policy allowed_dirs [{}] (pass --cwd <dir> inside allowed_dirs)",
+        canon_cwd.display(),
+        allowed_disp.join(", ")
     )))
 }
 
@@ -1353,6 +1444,64 @@ allow = [{ cmd = "pwd" }]
             PolicyConfig::from_toml_str(bad_host_ext, &home),
             Err(PolicyError::UnknownPolicyGroup(_))
         ));
+
+        // `--timeout=0` rejected when max is finite, allowed when max = "0"
+        assert!(matches!(
+            pol.evaluate_with_timeout(
+                "",
+                &ws,
+                &[],
+                &vec_s(&["git", "status"]),
+                &home,
+                Some("0"),
+                false,
+            ),
+            Err(PolicyError::TimeoutDenied(_))
+        ));
+
+        let toml_unlim = r#"
+allowed_dirs = ["~/Workspaces"]
+[timeout]
+default = "60s"
+max = "0"
+detached_max = "0"
+
+[hosts.local]
+inherit_defaults = true
+"#;
+        let pol_unlim =
+            PolicyConfig::from_toml_str(toml_unlim, &home).expect("valid unlimited toml");
+        let dec_unlim = pol_unlim
+            .evaluate_with_timeout(
+                "",
+                &ws,
+                &[],
+                &vec_s(&["git", "status"]),
+                &home,
+                Some("0"),
+                false,
+            )
+            .expect("unlimited fg timeout allowed");
+        assert_eq!(dec_unlim.timeout, None);
+
+        // Actionable hints for relative executable path and out-of-allowed_dirs cwd
+        let rel_err = pol
+            .evaluate("", &ws, &[], &vec_s(&["./scripts/run.sh"]), &home)
+            .unwrap_err()
+            .to_string();
+        assert!(rel_err.contains("bash ./scripts/run.sh"));
+
+        let cwd_err = pol
+            .evaluate(
+                "",
+                Path::new("/tmp"),
+                &[],
+                &vec_s(&["git", "status"]),
+                &home,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(cwd_err.contains("--cwd"));
 
         let _ = fs::remove_dir_all(&home);
     }

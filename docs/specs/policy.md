@@ -22,7 +22,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/daemon.md", "docs/specs/
 - **`read_only`**: `CONTEXT.md`, `ARCHITECTURE.md`
 - **Inbound Callers**: `src/daemon.rs` (evaluating incoming `EXEC_FG` / `EXEC_DETACH` binary frames and rendering `RULES` / `STATUS` responses), `src/cli.rs` (`--init-config` and offline `--rules` validation).
 - **Outbound Dependencies**: Rust standard library (`std::fs::symlink_metadata`, `std::os::unix::fs::MetadataExt`, `std::net::IpAddr`), `serde`, `toml`, `ipnet`, `url`, `regex`.
-- **`interface_contract`**: `PolicyConfig::load_with_source`, `PolicyConfig::default_toml`, `PolicyConfig::resolve_host`, `PolicyConfig::evaluate`, `validate_env_overrides`, `TargetMatcher::matches`, `build_remote_ssh_args`.
+- **`interface_contract`**: `PolicyConfig::load_with_source`, `PolicyConfig::default_toml`, `PolicyConfig::resolve_host`, `PolicyConfig::evaluate`, `PolicyConfig::evaluate_with_timeout`, `validate_env_overrides`, `TargetMatcher::matches`, `build_remote_ssh_args`.
 - **`verify_cmd`**: `cargo test policy:: && cargo test target:: && cargo test ssh::`
 
 ## Scope & Domain Rules
@@ -41,7 +41,8 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/daemon.md", "docs/specs/
   - **Ad-Hoc Environment Override Guard (`-e KEY=VAL`)**:
     - Keys must match `^[A-Za-z_][A-Za-z0-9_]*$` and must NEVER match dangerous loader, shell, credentials, or path-hijacking prefixes/names (case-insensitive): `DYLD_*`, `LD_*`, `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `IFS`, `CDPATH`, `PYTHONPATH`, `NODE_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `SSH_*`, `GIT_SSH*`, `GIT_EXEC_PATH`, `GIT_CONFIG*`, `GIT_ASKPASS`, `SUDO_*`, `SAPHAN_*`.
     - For `@<remote>` jobs, approved `-e KEY=VAL` pairs are single-quote exported (`KEY='VAL'`) ahead of `exec` in the remote command string.
-  - **Working Directory Containment (`allowed_dirs`)**: Canonical `std::fs::canonicalize(cwd)` must equal or reside under at least one canonical `allowed_dirs` entry (host-level `allowed_dirs` overrides top-level `allowed_dirs`; default `["~/Workspaces", "~/oopsbox"]`).
+  - **Working Directory Containment (`allowed_dirs`)**: Canonical `std::fs::canonicalize(cwd)` must equal or reside under at least one canonical `allowed_dirs` entry (host-level `allowed_dirs` overrides top-level `allowed_dirs`; default `["~/Workspaces", "~/oopsbox"]`), returning an actionable list of allowed directories and `--cwd` hint on denial. Relative executable paths (`./...`) are denied with an interpreter hint (`bash ...` / `sh ...`).
+  - **Timeout Governance (`[timeout]` & `--timeout`)**: `default`, `max`, `detached_max`, and per-rule `timeout` accept human durations (`30s`, `15m`, `2h`) or `"0"` / `"none"` / `"unlimited"` (no timeout). CLI `--timeout <dur>` overrides `default`/rule timeout up to the effective ceiling (`max` for foreground, `detached_max` for detached); requesting `0` or a duration above a finite ceiling fails fast with `PolicyError::TimeoutDenied`.
   - **Ordered Prefix, Flag & `curl` URL Target Guards**:
     - `cmd = "git push"` requires `argv[0] == "git"` and `argv[1] == "push"` (blocking leading option injection such as `git -c core.sshCommand=... push`).
     - `deny_flags` blocks exact matches (`--force`), `=` assignments (`--output=/tmp/x`), and short flag clusters (`-vf` matching `-f`).
@@ -112,8 +113,8 @@ allow = [
 - **`PolicyConfig`**: `{ allowed_dirs: Vec<String>, timeout: TimeoutConfig, policies: BTreeMap<String, RuleSet>, hosts: BTreeMap<String, HostRuleSet> }`
 - **`HostRuleSet`**: `{ extends: Vec<String>, inherit_defaults: Option<bool>, ssh: Option<String>, ssh_multiplex: Option<bool>, ssh_persist: Option<String>, workdir: Option<String>, allowed_dirs: Vec<String>, allow: Vec<CommandRule>, deny: Vec<CommandRule> }`
 - **`CommandRule`**: `{ cmd: String, timeout: Option<String>, allow_redirects: bool, deny_flags: Vec<String>, allow_targets: Vec<String>, deny_targets: Vec<String> }`
-- **`EvalDecision`**: `{ target: Option<String>, ssh_host: Option<String>, ssh_multiplex: bool, ssh_persist: String, remote_workdir: Option<String>, program: String, args: Vec<String>, env: Vec<(String, String)>, cwd: PathBuf, timeout: Duration, detached_timeout: Duration, matched_rule: String }`
-- **Errors**: Deterministic `PolicyError` variants (`InsecurePermissions`, `SymlinkRejected`, `OwnerMismatch`, `ParseError`, `CyclicExtends`, `UnknownPolicyGroup`, `ControlPlaneDenied`, `EnvDenied`, `WorkDirDenied`, `TargetDenied`, `CommandDenied`, `FlagDenied`, `UrlTargetDenied`).
+- **`EvalDecision`**: `{ target: Option<String>, ssh_host: Option<String>, ssh_multiplex: bool, ssh_persist: String, remote_workdir: Option<String>, program: String, args: Vec<String>, env: Vec<(String, String)>, cwd: PathBuf, timeout: Option<Duration>, detached_timeout: Option<Duration>, matched_rule: String }`
+- **Errors**: Deterministic `PolicyError` variants (`InsecurePermissions`, `SymlinkRejected`, `OwnerMismatch`, `ParseError`, `CyclicExtends`, `UnknownPolicyGroup`, `ControlPlaneDenied`, `EnvDenied`, `WorkDirDenied`, `TargetDenied`, `CommandDenied`, `FlagDenied`, `UrlTargetDenied`, `TimeoutDenied`).
 
 ## Acceptance & Verification
 - **Happy Path**: Valid `0600` TOML loads cleanly, merges `policies.default` + `extends` list + `hosts.<name>`, permits safe `-e RUST_LOG=debug`, permits `curl` to `127.0.0.1` and `.oops`, permits arbitrary commands under `cmd = "*"` on test hosts, and formats single-quoted `ControlMaster` SSH commands with `--`.

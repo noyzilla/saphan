@@ -63,6 +63,8 @@ pub enum CliAction {
         detach: bool,
         name: String,
         target: String,
+        cwd: Option<String>,
+        timeout: Option<String>,
         env: Vec<(String, String)>,
         argv: Vec<String>,
     },
@@ -75,6 +77,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 
     let mut detach = false;
     let mut name = String::new();
+    let mut cwd: Option<String> = None;
+    let mut timeout: Option<String> = None;
     let mut env_pairs: Vec<(String, String)> = Vec::new();
     let mut i = 0;
 
@@ -92,30 +96,30 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "-h" | "--help" => return Ok(CliAction::Help),
             "-V" | "--version" => return Ok(CliAction::Version),
             "--skill" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 if args.len() > i + 1 {
                     return Err("usage: saphan --skill".to_string());
                 }
                 return Ok(CliAction::Skill);
             }
             "--status" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 return Ok(CliAction::Status);
             }
             "--enable" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 return Ok(CliAction::Enable);
             }
             "--disable" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 return Ok(CliAction::Disable);
             }
             "--daemon" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 return Ok(CliAction::Daemon);
             }
             "--jobs" | "--ps" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let mut follow = false;
                 for extra in &args[i + 1..] {
                     match extra.as_str() {
@@ -130,11 +134,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 return Ok(CliAction::Jobs { follow });
             }
             "--watch" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 return Ok(CliAction::Watch);
             }
             "--init-config" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let mut force = false;
                 for extra in &args[i + 1..] {
                     if extra == "-f" || extra == "--force" {
@@ -148,7 +152,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 return Ok(CliAction::InitConfig { force });
             }
             "--rules" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let target = args.get(i + 1).cloned().unwrap_or_default();
                 if args.len() > i + 2 {
                     return Err("usage: saphan --rules [@<remote>|local]".to_string());
@@ -156,7 +160,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 return Ok(CliAction::Rules { target });
             }
             "--kill" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let sel = args
                     .get(i + 1)
                     .filter(|s| !s.trim().is_empty())
@@ -166,7 +170,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 });
             }
             "--attach" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let sel = args
                     .get(i + 1)
                     .filter(|s| !s.trim().is_empty())
@@ -176,7 +180,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 });
             }
             "--logs" => {
-                ensure_no_exec_modifiers(detach, &name, &env_pairs, tok)?;
+                ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
                 let mut selector: Option<String> = None;
                 let mut tail_lines: u32 = 100;
                 let mut follow = false;
@@ -236,6 +240,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 name = val.clone();
                 i += 2;
             }
+            "-C" | "--cwd" | "--pwd" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("flag '{tok}' requires a directory path"))?;
+                cwd = Some(val.clone());
+                i += 2;
+            }
+            "-t" | "--timeout" => {
+                let val = args
+                    .get(i + 1)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        format!("flag '{tok}' requires a duration (e.g. 30s, 10m, 0)")
+                    })?;
+                timeout = Some(val.clone());
+                i += 2;
+            }
             "-e" | "--env" => {
                 let raw = args
                     .get(i + 1)
@@ -245,13 +267,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             other => {
                 if let Some(val) = other.strip_prefix("--rules=") {
-                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--rules")?;
+                    ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, "--rules")?;
                     return Ok(CliAction::Rules {
                         target: val.to_string(),
                     });
                 }
                 if let Some(val) = other.strip_prefix("--kill=") {
-                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--kill")?;
+                    ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, "--kill")?;
                     if val.trim().is_empty() {
                         return Err("usage: saphan --kill <job-id|name|all>".to_string());
                     }
@@ -260,7 +282,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     });
                 }
                 if let Some(val) = other.strip_prefix("--attach=") {
-                    ensure_no_exec_modifiers(detach, &name, &env_pairs, "--attach")?;
+                    ensure_no_exec_modifiers(
+                        detach, &name, &cwd, &timeout, &env_pairs, "--attach",
+                    )?;
                     if val.trim().is_empty() {
                         return Err("usage: saphan --attach <job-id|name>".to_string());
                     }
@@ -273,6 +297,27 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                         return Err("flag '--name=' requires a session label".to_string());
                     }
                     name = val.to_string();
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = other
+                    .strip_prefix("--cwd=")
+                    .or_else(|| other.strip_prefix("--pwd="))
+                {
+                    if val.trim().is_empty() {
+                        return Err("flag '--cwd=' requires a directory path".to_string());
+                    }
+                    cwd = Some(val.to_string());
+                    i += 1;
+                    continue;
+                }
+                if let Some(val) = other.strip_prefix("--timeout=") {
+                    if val.trim().is_empty() {
+                        return Err(
+                            "flag '--timeout=' requires a duration (e.g. 30s, 10m, 0)".to_string()
+                        );
+                    }
+                    timeout = Some(val.to_string());
                     i += 1;
                     continue;
                 }
@@ -312,6 +357,8 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         detach,
         name,
         target,
+        cwd,
+        timeout,
         env: env_pairs,
         argv,
     })
@@ -320,12 +367,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
 fn ensure_no_exec_modifiers(
     detach: bool,
     name: &str,
+    cwd: &Option<String>,
+    timeout: &Option<String>,
     env: &[(String, String)],
     flag: &str,
 ) -> Result<(), String> {
-    if detach || !name.is_empty() || !env.is_empty() {
+    if detach || !name.is_empty() || cwd.is_some() || timeout.is_some() || !env.is_empty() {
         return Err(format!(
-            "cannot combine execution modifiers (-d/--name/-e) with management flag {flag:?}"
+            "cannot combine execution modifiers (-d/--name/-C/-t/-e) with management flag {flag:?}"
         ));
     }
     Ok(())
@@ -441,28 +490,51 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
             detach,
             name,
             target,
+            cwd,
+            timeout,
             env,
             argv,
         } => {
-            let cwd = match std::env::current_dir() {
-                Ok(d) => d.display().to_string(),
-                Err(e) => {
-                    eprintln!("saphan: failed resolving current working directory: {e}");
-                    return 1;
+            let cwd_str = match cwd {
+                Some(dir) => {
+                    let p = Path::new(&dir);
+                    if p.is_absolute() {
+                        dir
+                    } else {
+                        match std::env::current_dir() {
+                            Ok(cur) => cur.join(p).display().to_string(),
+                            Err(e) => {
+                                eprintln!(
+                                    "saphan: failed resolving current working directory: {e}"
+                                );
+                                return 1;
+                            }
+                        }
+                    }
                 }
+                None => match std::env::current_dir() {
+                    Ok(d) => d.display().to_string(),
+                    Err(e) => {
+                        eprintln!("saphan: failed resolving current working directory: {e}");
+                        return 1;
+                    }
+                },
             };
+            let timeout_str = timeout.unwrap_or_default();
             let req = if detach {
                 RequestFrame::ExecDetach {
                     name,
                     target,
-                    cwd,
+                    cwd: cwd_str,
+                    timeout: timeout_str,
                     env,
                     argv,
                 }
             } else {
                 RequestFrame::ExecFg {
                     target,
-                    cwd,
+                    cwd: cwd_str,
+                    timeout: timeout_str,
                     env,
                     argv,
                 }
@@ -771,14 +843,18 @@ pub fn print_help(out: &mut dyn Write) {
         r#"saphan {} - macOS Named-Pipe Sandbox Execution Bridge
 
 USAGE:
-  saphan [-e KEY=VAL]... <cmd> [args...]                   Run on local Mac outside sandbox
-  saphan [-e KEY=VAL]... @<remote> <cmd> [args...]         Run on @<remote> over multiplexed SSH
-  saphan -d [--name <label>] [@<remote>] <cmd> [args...]   Start detached background session
+  saphan [FLAGS...] <cmd> [args...]                   Run on local Mac outside sandbox
+  saphan [FLAGS...] @<remote> <cmd> [args...]         Run on @<remote> over multiplexed SSH
+  saphan -d [--name <label>] [FLAGS...] <cmd>         Start detached background session
 
-SESSION & MONITOR FLAGS:
+EXECUTION MODIFIERS (must appear before @<remote> or <cmd>):
+  -t, --timeout <dur>                Override timeout (e.g. 30s, 10m, 6h, 0 for unlimited)
+  -C, --cwd, --pwd <dir>             Override working directory (must be in allowed_dirs)
+  -e, --env <KEY=VAL>                Pass safe environment variable override (repeatable)
   -d, --detach                       Run command in a detached background session (survives turn exit)
       --name <label>                 Assign human-readable label to a detached session
-  -e, --env <KEY=VAL>                Pass safe environment variable override (repeatable)
+
+SESSION & MONITOR FLAGS:
       --jobs, --ps [-f|--follow]     List active/retained jobs (pass -f for live 1s table refresh)
       --logs [-f] [-n N] <id|name>   Show buffered detached logs (pass -f to follow live like tail -f)
       --attach <id|name>             Attach live to full detached session backlog (Ctrl+C detaches)
@@ -797,6 +873,8 @@ DAEMON & POLICY FLAGS:
 
 EXAMPLES:
   saphan git push
+  saphan -t 0 cargo test --all
+  saphan -C ~/Workspaces/app go test ./...
   saphan oops ps -a
   saphan curl -s https://myapp.web.oops/health | jq .
   saphan @prod-01 ls -l
@@ -831,6 +909,8 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 target: String::new(),
+                cwd: None,
+                timeout: None,
                 env: Vec::new(),
                 argv: vec_s(&["ls", "-la"]),
             }
@@ -842,6 +922,8 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 target: "@prod-01".to_string(),
+                cwd: None,
+                timeout: None,
                 env: Vec::new(),
                 argv: vec_s(&["ls", "-l"]),
             }
@@ -854,17 +936,22 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 target: String::new(),
+                cwd: None,
+                timeout: None,
                 env: Vec::new(),
                 argv: vec_s(&["oops", "up", "-d"]),
             }
         );
 
-        // Leading -d + --name + -e detaches session while preserving trailing flags
+        // Leading -d + --name + -e + -t + -C detaches session while preserving trailing flags
         assert_eq!(
             parse_cli_args(&vec_s(&[
                 "-d",
                 "--name",
                 "api",
+                "--timeout=0",
+                "-C",
+                "/Users/demo/Workspaces/app",
                 "-e",
                 "RUST_LOG=debug",
                 "cargo",
@@ -878,8 +965,34 @@ mod tests {
                 detach: true,
                 name: "api".to_string(),
                 target: String::new(),
+                cwd: Some("/Users/demo/Workspaces/app".to_string()),
+                timeout: Some("0".to_string()),
                 env: vec![("RUST_LOG".to_string(), "debug".to_string())],
                 argv: vec_s(&["cargo", "run", "--", "--port", "8080"]),
+            }
+        );
+
+        // --pwd= and -t before <cmd>, while trailing -t/--cwd belong to <cmd>
+        assert_eq!(
+            parse_cli_args(&vec_s(&[
+                "-t",
+                "10m",
+                "--pwd=/tmp",
+                "cmd",
+                "-t",
+                "foo",
+                "--cwd",
+                "bar"
+            ]))
+            .unwrap(),
+            CliAction::Exec {
+                detach: false,
+                name: String::new(),
+                target: String::new(),
+                cwd: Some("/tmp".to_string()),
+                timeout: Some("10m".to_string()),
+                env: Vec::new(),
+                argv: vec_s(&["cmd", "-t", "foo", "--cwd", "bar"]),
             }
         );
 
@@ -890,6 +1003,8 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 target: String::new(),
+                cwd: None,
+                timeout: None,
                 env: Vec::new(),
                 argv: vec_s(&["ps", "aux"]),
             }

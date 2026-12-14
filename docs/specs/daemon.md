@@ -41,7 +41,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
     - For `Opcode::ExecFg`, daemon passes `out.fifo` and `err.fifo` write-fds directly to `Command::stdout` and `Command::stderr` (`Stdio::from(File)`), streaming bytes directly through kernel pipe buffers with zero disk writes.
     - Daemon holds `ctl.fifo` write-fd open while waiting for child exit, timeout, cancel signal, or periodic `0x00` keepalive ping failure (`EPIPE`, since macOS XNU `fifofs` does not wake `poll(write_fd, POLLHUP)` on reader close). If the foreground client dies or receives `Ctrl+C`, `ctl.fifo` returns `EPIPE` and the daemon terminates `-pgid`. On completion, clients decode `StatusFrame` via `StatusFrame::try_decode_complete` and opportunistically drain non-blocking FIFOs without blocking on XNU empty-close `poll(POLLIN)` timeouts.
   - **`tmux`-Style Detached Background Sessions (`Opcode::ExecDetach`, `Logs`, `LogsFollow`, `Attach`, `Kill`)**:
-    - `Opcode::ExecDetach` validates the command against `~/.saphan/config.toml` (enforcing unique `--name <label>` among running detached sessions if supplied), spawns the child with `process_group(0)` and internal OS pipes, writes the assigned `<job_id>` (and name) to `out.fifo` + `StatusFrame(exit_code = 0)`, and keeps supervising the child in the background up to `detached_timeout` (default `2h`).
+    - `Opcode::ExecDetach` validates the command against `~/.saphan/config.toml` (enforcing unique `--name <label>` among running detached sessions if supplied), spawns the child with `process_group(0)` and internal OS pipes, writes the assigned `<job_id>` (and name) to `out.fifo` + `StatusFrame(exit_code = 0)`, and keeps supervising the child in the background up to `detached_timeout` (default `2h`, or unlimited when `None`).
     - Background reader threads capture child `stdout`/`stderr` into a bounded `512 KiB` ring buffer (`VecDeque<u8>`) and fan out live chunks to any attached `Opcode::Attach` or `Opcode::LogsFollow` viewers (`out.fifo`). Retained finished session buffers stay inspectable via `--logs` (up to `32` recent finished sessions) before eviction.
     - `Opcode::LogsFollow` atomically slices the last `tail_lines` lines from the session ring buffer (`0` = full buffer) while subscribing the viewer channel under the same mutex lock so zero bytes are lost or duplicated between the tail snapshot and live stream. If the session is already finished, it flushes the tail slice and returns `StatusFrame::ok(exit_code)` immediately.
     - Pressing `Ctrl+C` during `saphan --attach` or `saphan --logs -f` closes the viewer's read fds (`EPIPE` on `out.fifo`/`ctl.fifo`) and detaches ONLY that viewer without killing the background session; `saphan --kill <id|name|all>` (or `--disable`) terminates the session's `-pgid`.
@@ -60,9 +60,9 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 ### Binary Frame Format (`src/ipc.rs`, Little-Endian, Zero JSON)
 - **Primitives**: `u8`, `u32` (LE), `i32` (LE), `str`/`bytes` encoded as `[u32 byte_len][utf8_bytes]`, `Vec<T>` encoded as `[u32 count][items...]`.
 - **`req.bin` (`RequestFrame`)**:
-  - Magic: `b"SAPH"` (`4` bytes) + Version: `1u8` + `Opcode` (`u8`):
-    - `0x01` `ExecFg { target: String, cwd: String, env: Vec<(String, String)>, argv: Vec<String> }`
-    - `0x02` `ExecDetach { name: String, target: String, cwd: String, env: Vec<(String, String)>, argv: Vec<String> }`
+  - Magic: `b"SAPH"` (`4` bytes) + Version: `2u8` + `Opcode` (`u8`):
+    - `0x01` `ExecFg { target: String, cwd: String, timeout: String, env: Vec<(String, String)>, argv: Vec<String> }`
+    - `0x02` `ExecDetach { name: String, target: String, cwd: String, timeout: String, env: Vec<(String, String)>, argv: Vec<String> }`
     - `0x03` `Status`
     - `0x04` `Rules { target: String }`
     - `0x05` `Jobs`

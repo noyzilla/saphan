@@ -4,7 +4,11 @@ All notable changes to `saphan` are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-16
+
 ### Added
+- **Read-Only Foreground Job Logs & Human-Readable Duration (`daemon`)**: Added `pump_pipe_tee` and `find_log_session` so `--logs`, `--logs -f`, and `--attach` work as read-only viewers on active foreground (`fg`) jobs without disrupting the caller's separated `stdout`/`stderr` streams, and formatted `--ps` `ELAPSED` and `--status` `uptime` as `1d·4h·3m·1s` (`src/daemon.rs`).
+- **Pre-Command Timeout & Working-Directory Overrides (`cli`, `policy`)**: Added `-t`/`--timeout <dur>` and `-C`/`--cwd`/`--pwd <dir>` flags before `@<remote>`/`<cmd>` with actionable policy hints (`src/cli.rs`, `src/policy.rs`).
 - **Embedded Skill Flag (`cli`)**: Added `saphan --skill` (`include_str!("../docs/howto/gemini-skill/SKILL.md")`) so machines with only `/usr/local/bin/saphan` installed can register the Gemini App skill offline in a single prompt without cloning the repository (`src/cli.rs`, `README.md`).
 - **Live Job Table Refresh & Tail-Follow Session Logs (`cli`, `daemon`)**: Added `saphan --jobs -f` (`--ps -f` / `--follow`) flicker-free `1s` ANSI live table refresh (with automatic daemon-restart resilience and non-TTY plain-text fallback) and `saphan --logs [-f|--follow] [-n <lines>] <id|name>` (`Opcode 0x09` `LogsFollow`) atomic tail-slice + live output streaming (`src/cli.rs`, `src/ipc.rs`, `src/daemon.rs`).
 - **TOML Policy & Multiplexed SSH Engine (`policy`)**: Added `~/.saphan/config.toml` (`0600`, symlink-guarded) parser with separated `[policies.<group>]` templates and `[hosts.<host>]` targets, list-only `extends = [...]`, `cmd = "*"` test-host wildcard, `-e KEY=VAL` dangerous-env guard, CIDR/domain/wildcard/regex `curl` URL target matcher, and single-quoted OpenSSH `ControlMaster` builder (`src/policy.rs`, `src/target.rs`, `src/ssh.rs`).

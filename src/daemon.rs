@@ -54,6 +54,7 @@ struct ActiveFgJob {
     argv: Vec<String>,
     started_at: Instant,
     cancel_flag: Arc<AtomicBool>,
+    log_entry: Arc<Mutex<DetachedSessionEntry>>,
 }
 
 struct DetachedSessionEntry {
@@ -132,6 +133,18 @@ impl SharedState {
             }
         }
         None
+    }
+
+    fn find_log_session(&self, selector: &str) -> Option<Arc<Mutex<DetachedSessionEntry>>> {
+        if let Some(fg) = self.fg_jobs.get(selector) {
+            return Some(Arc::clone(&fg.log_entry));
+        }
+        for (id, fg) in &self.fg_jobs {
+            if id.starts_with(selector) {
+                return Some(Arc::clone(&fg.log_entry));
+            }
+        }
+        self.find_detached(selector)
     }
 
     fn has_running_detached_name(&self, name: &str) -> bool {
@@ -503,16 +516,7 @@ fn handle_exec_fg(
         }
     };
 
-    let mut child = match spawn_evaluated_command(
-        cfg,
-        &decision,
-        Stdio::from(out_w),
-        Stdio::from(
-            err_w
-                .try_clone()
-                .unwrap_or_else(|_| File::create("/dev/null").unwrap()),
-        ),
-    ) {
+    let mut child = match spawn_evaluated_command(cfg, &decision, Stdio::piped(), Stdio::piped()) {
         Ok(c) => c,
         Err((code, msg)) => {
             broadcast_watch(
@@ -520,6 +524,7 @@ fn handle_exec_fg(
                 &format!("FAIL   {target_label} $ {cmd_preview} ({msg})"),
             );
             let _ = writeln!(err_w, "saphan: {msg}");
+            drop(out_w);
             drop(err_w);
             let _ = ctl_w.write_all(
                 &StatusFrame {
@@ -532,13 +537,37 @@ fn handle_exec_fg(
             return;
         }
     };
-    // Drop daemon's extra err_w handle so only the child holds stdout/stderr FIFOs open!
-    drop(err_w);
 
     let pid = child.id();
     let pgid = pid as i32;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let started_at = Instant::now();
+
+    let log_entry = Arc::new(Mutex::new(DetachedSessionEntry {
+        job_id: job_id.to_string(),
+        name: String::new(),
+        target: target_label.clone(),
+        pid,
+        pgid,
+        argv: argv.to_vec(),
+        started_at,
+        finished_at: None,
+        finished: false,
+        exit_code: None,
+        status_label: "running".to_string(),
+        cancel_flag: Arc::clone(&cancel_flag),
+        ring: VecDeque::with_capacity(16 * 1024),
+        viewers: Vec::new(),
+    }));
+
+    let out_handle = child.stdout.take().map(|child_out| {
+        let entry_out = Arc::clone(&log_entry);
+        thread::spawn(move || pump_pipe_tee(child_out, out_w, entry_out))
+    });
+    let err_handle = child.stderr.take().map(|child_err| {
+        let entry_err = Arc::clone(&log_entry);
+        thread::spawn(move || pump_pipe_tee(child_err, err_w, entry_err))
+    });
 
     if let Ok(mut st) = state.lock() {
         st.fg_jobs.insert(
@@ -551,6 +580,7 @@ fn handle_exec_fg(
                 argv: argv.to_vec(),
                 started_at,
                 cancel_flag: Arc::clone(&cancel_flag),
+                log_entry: Arc::clone(&log_entry),
             },
         );
     }
@@ -608,6 +638,22 @@ fn handle_exec_fg(
 
         thread::sleep(Duration::from_millis(15));
     };
+
+    if let Some(h) = out_handle {
+        let _ = h.join();
+    }
+    if let Some(h) = err_handle {
+        let _ = h.join();
+    }
+    if let Ok(mut g) = log_entry.lock() {
+        let label = match final_tag {
+            StatusTag::Killed => "killed",
+            StatusTag::TimedOut => "timed_out",
+            StatusTag::Failed => "failed",
+            _ => "exited",
+        };
+        g.mark_finished(exit_code, label);
+    }
 
     if let Ok(mut st) = state.lock() {
         st.fg_jobs.remove(job_id);
@@ -844,6 +890,32 @@ fn pump_pipe_to_session<R: Read>(mut reader: R, entry: Arc<Mutex<DetachedSession
     }
 }
 
+fn pump_pipe_tee<R: Read>(
+    mut reader: R,
+    mut client_writer: File,
+    entry: Arc<Mutex<DetachedSessionEntry>>,
+) {
+    let mut buf = [0u8; 8192];
+    let mut writer_alive = true;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                if writer_alive && client_writer.write_all(chunk).is_err() {
+                    writer_alive = false;
+                }
+                if let Ok(mut g) = entry.lock() {
+                    g.push_output(chunk);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    drop(client_writer);
+}
+
 fn handle_status(
     cfg: &Arc<DaemonConfig>,
     state: &Arc<Mutex<SharedState>>,
@@ -872,7 +944,7 @@ fn handle_status(
     let _ = writeln!(out_w, "status:         running");
     let _ = writeln!(out_w, "pid:            {}", std::process::id());
     let _ = writeln!(out_w, "version:        {}", cfg.version);
-    let _ = writeln!(out_w, "uptime:         {uptime_s}s");
+    let _ = writeln!(out_w, "uptime:         {}", format_duration_human(uptime_s));
     let _ = writeln!(
         out_w,
         "ipc_dir:        {} (mkfifo stream)",
@@ -1023,20 +1095,20 @@ fn handle_jobs_table(
         } else {
             let _ = writeln!(
                 out_w,
-                "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<8} COMMAND",
+                "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} COMMAND",
                 "JOB ID", "NAME", "MODE", "PID", "TARGET", "STATE", "ELAPSED"
             );
             for j in st.fg_jobs.values() {
                 let _ = writeln!(
                     out_w,
-                    "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<8} {}",
+                    "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} {}",
                     j.job_id,
                     "-",
                     "fg",
                     j.pid,
                     j.target,
                     "running",
-                    format!("{}s", j.started_at.elapsed().as_secs()),
+                    format_duration_human(j.started_at.elapsed().as_secs()),
                     j.argv.join(" ")
                 );
             }
@@ -1055,14 +1127,14 @@ fn handle_jobs_table(
                             .as_secs();
                         let _ = writeln!(
                             out_w,
-                            "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<8} {}",
+                            "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} {}",
                             g.job_id,
                             name_disp,
                             "detach",
                             g.pid,
                             g.target,
                             state_disp,
-                            format!("{elapsed_secs}s"),
+                            format_duration_human(elapsed_secs),
                             g.argv.join(" ")
                         );
                     }
@@ -1075,6 +1147,28 @@ fn handle_jobs_table(
     let _ = ctl_w.write_all(&StatusFrame::ok(0).encode());
 }
 
+fn format_duration_human(total_secs: u64) -> String {
+    let days = total_secs / 86_400;
+    let hours = (total_secs % 86_400) / 3_600;
+    let mins = (total_secs % 3_600) / 60;
+    let secs = total_secs % 60;
+
+    let mut parts = Vec::with_capacity(4);
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if mins > 0 {
+        parts.push(format!("{mins}m"));
+    }
+    if secs > 0 || parts.is_empty() {
+        parts.push(format!("{secs}s"));
+    }
+    parts.join("·")
+}
+
 fn handle_logs(
     state: &Arc<Mutex<SharedState>>,
     selector: &str,
@@ -1083,9 +1177,12 @@ fn handle_logs(
     mut err_w: File,
     mut ctl_w: File,
 ) {
-    let found = state.lock().ok().and_then(|st| st.find_detached(selector));
+    let found = state
+        .lock()
+        .ok()
+        .and_then(|st| st.find_log_session(selector));
     let Some(entry) = found else {
-        let msg = format!("no detached session matching {selector:?}");
+        let msg = format!("no active job or detached session matching {selector:?}");
         let _ = writeln!(err_w, "saphan: {msg}");
         drop(out_w);
         drop(err_w);
@@ -1138,9 +1235,12 @@ fn handle_logs_follow(
     mut err_w: File,
     mut ctl_w: File,
 ) {
-    let found = state.lock().ok().and_then(|st| st.find_detached(selector));
+    let found = state
+        .lock()
+        .ok()
+        .and_then(|st| st.find_log_session(selector));
     let Some(entry) = found else {
-        let msg = format!("no detached session matching {selector:?}");
+        let msg = format!("no active job or detached session matching {selector:?}");
         let _ = writeln!(err_w, "saphan: {msg}");
         drop(out_w);
         drop(err_w);
@@ -1674,6 +1774,130 @@ allow = [
         .expect("logs follow");
         assert_eq!(lf_st.exit_code, 3);
         assert_eq!(String::from_utf8_lossy(&lf_out), "L2\nL3\nL4-LIVE\n");
+    }
+
+    #[test]
+    fn fg_jobs_support_read_only_logs_and_logs_follow() {
+        let toml_cfg = r#"
+allowed_dirs = ["~/Workspaces"]
+[hosts.local]
+inherit_defaults = false
+allow = [
+  { cmd = "sh", timeout = "5s" },
+]
+"#;
+        let td = TestDaemon::start(toml_cfg, |_| {});
+
+        let ipc_bg = td.ipc_dir.clone();
+        let ws_bg = td.ws_dir.clone();
+        let fg_thread = thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let st = execute_request(
+                &ipc_bg,
+                &RequestFrame::ExecFg {
+                    target: String::new(),
+                    cwd: ws_bg.display().to_string(),
+                    timeout: String::new(),
+                    env: Vec::new(),
+                    argv: vec![
+                        "sh".to_string(),
+                        "-c".to_string(),
+                        "printf 'FG1\nFG2\n'; printf 'FG_ERR\n' >&2; sleep 0.35; printf 'FG3_LIVE\n'; exit 4".to_string(),
+                    ],
+                },
+                None,
+                &mut out,
+                &mut err,
+            )
+            .expect("exec fg");
+            (st, out, err)
+        });
+
+        // Wait until the foreground job appears in --jobs / --ps
+        let mut fg_id = String::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut j_out = Vec::new();
+            let mut j_err = Vec::new();
+            if execute_request(
+                &td.ipc_dir,
+                &RequestFrame::Jobs,
+                None,
+                &mut j_out,
+                &mut j_err,
+            )
+            .is_ok()
+            {
+                let table = String::from_utf8_lossy(&j_out);
+                for line in table.lines() {
+                    if line.contains(" fg ") {
+                        if let Some(id) = line.split_whitespace().next() {
+                            fg_id = id.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+            if !fg_id.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!fg_id.is_empty(), "foreground job did not appear in --jobs");
+
+        thread::sleep(Duration::from_millis(80));
+
+        // Snapshot --logs on the running fg job
+        let mut snap_out = Vec::new();
+        let mut snap_err = Vec::new();
+        let snap_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::Logs {
+                selector: fg_id.clone(),
+                tail_lines: 10,
+            },
+            None,
+            &mut snap_out,
+            &mut snap_err,
+        )
+        .expect("fg logs snapshot");
+        assert_eq!(snap_st.exit_code, 0);
+        let snap_str = String::from_utf8_lossy(&snap_out);
+        assert!(snap_str.contains("FG1"));
+        assert!(snap_str.contains("FG_ERR"));
+
+        // Live --logs -f on the running fg job
+        let mut follow_out = Vec::new();
+        let mut follow_err = Vec::new();
+        let follow_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::LogsFollow {
+                selector: fg_id,
+                tail_lines: 1,
+            },
+            None,
+            &mut follow_out,
+            &mut follow_err,
+        )
+        .expect("fg logs follow");
+        assert_eq!(follow_st.exit_code, 4);
+        assert!(String::from_utf8_lossy(&follow_out).contains("FG3_LIVE"));
+
+        let (fg_st, fg_out, fg_err) = fg_thread.join().expect("fg thread join");
+        assert_eq!(fg_st.exit_code, 4);
+        assert_eq!(String::from_utf8_lossy(&fg_out), "FG1\nFG2\nFG3_LIVE\n");
+        assert_eq!(String::from_utf8_lossy(&fg_err), "FG_ERR\n");
+    }
+
+    #[test]
+    fn format_duration_human_splits_days_hours_minutes_seconds() {
+        assert_eq!(format_duration_human(0), "0s");
+        assert_eq!(format_duration_human(59), "59s");
+        assert_eq!(format_duration_human(60), "1m");
+        assert_eq!(format_duration_human(2698), "44m·58s");
+        assert_eq!(format_duration_human(49026), "13h·37m·6s");
+        assert_eq!(format_duration_human(100_981), "1d·4h·3m·1s");
     }
 
     #[test]

@@ -4,6 +4,11 @@ All notable changes to `saphan` are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **Embedded `saphan-orchestrator` Skill (`cli`)**: Added `docs/howto/saphan-orchestrator-skill/SKILL.md` and extended `saphan --skill [saphan|saphan-orchestrator|--list]` (`--skill=saphan-orchestrator`) so Gemini App accounts can install/export both `saphan` and `saphan-orchestrator` offline from `/usr/local/bin/saphan` (`src/cli.rs`, `README.md`, `docs/specs/cli.md`).
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

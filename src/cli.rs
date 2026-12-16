@@ -11,6 +11,8 @@ use crate::launchd::{disable_launchd, enable_launchd};
 use crate::policy::PolicyConfig;
 
 pub const EMBEDDED_GEMINI_SKILL: &str = include_str!("../docs/howto/gemini-skill/SKILL.md");
+pub const EMBEDDED_ORCHESTRATOR_SKILL: &str =
+    include_str!("../docs/howto/saphan-orchestrator-skill/SKILL.md");
 
 static SIGNAL_ABORT: AtomicBool = AtomicBool::new(false);
 
@@ -33,7 +35,9 @@ pub fn install_signal_handlers() {
 pub enum CliAction {
     Help,
     Version,
-    Skill,
+    Skill {
+        name: Option<String>,
+    },
     Status,
     Enable,
     Disable,
@@ -97,10 +101,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "-V" | "--version" => return Ok(CliAction::Version),
             "--skill" => {
                 ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
-                if args.len() > i + 1 {
-                    return Err("usage: saphan --skill".to_string());
+                if args.len() > i + 2 {
+                    return Err(
+                        "usage: saphan --skill [saphan|saphan-orchestrator|--list]".to_string()
+                    );
                 }
-                return Ok(CliAction::Skill);
+                let selected = args.get(i + 1).map(|s| s.as_str());
+                return parse_skill_selector(selected);
             }
             "--status" => {
                 ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, tok)?;
@@ -266,6 +273,15 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 i += 2;
             }
             other => {
+                if let Some(val) = other.strip_prefix("--skill=") {
+                    ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, "--skill")?;
+                    if args.len() > i + 1 {
+                        return Err(
+                            "usage: saphan --skill [saphan|saphan-orchestrator|--list]".to_string()
+                        );
+                    }
+                    return parse_skill_selector(Some(val));
+                }
                 if let Some(val) = other.strip_prefix("--rules=") {
                     ensure_no_exec_modifiers(detach, &name, &cwd, &timeout, &env_pairs, "--rules")?;
                     return Ok(CliAction::Rules {
@@ -380,6 +396,24 @@ fn ensure_no_exec_modifiers(
     Ok(())
 }
 
+fn parse_skill_selector(selected: Option<&str>) -> Result<CliAction, String> {
+    match selected {
+        None => Ok(CliAction::Skill { name: None }),
+        Some("saphan") => Ok(CliAction::Skill {
+            name: Some("saphan".to_string()),
+        }),
+        Some("saphan-orchestrator") => Ok(CliAction::Skill {
+            name: Some("saphan-orchestrator".to_string()),
+        }),
+        Some("--list" | "list") => Ok(CliAction::Skill {
+            name: Some("--list".to_string()),
+        }),
+        Some(other) => Err(format!(
+            "unknown skill {other:?} (available: saphan, saphan-orchestrator)"
+        )),
+    }
+}
+
 fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
     let (k, v) = raw
         .split_once('=')
@@ -414,8 +448,16 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
             println!("saphan {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        CliAction::Skill => {
-            print!("{EMBEDDED_GEMINI_SKILL}");
+        CliAction::Skill { name } => {
+            match name.as_deref() {
+                None | Some("saphan") => print!("{EMBEDDED_GEMINI_SKILL}"),
+                Some("saphan-orchestrator") => print!("{EMBEDDED_ORCHESTRATOR_SKILL}"),
+                Some("--list") => {
+                    println!("saphan");
+                    println!("saphan-orchestrator");
+                }
+                Some(_) => unreachable!("validated by parse_skill_selector"),
+            }
             let _ = io::stdout().flush();
             0
         }
@@ -865,7 +907,7 @@ DAEMON & POLICY FLAGS:
       --status                       Show daemon health, PID, and policy status (default with no args)
       --rules [@<remote>]            Inspect effective allow/deny rules for all hosts or one host
       --init-config [--force]        Write starter ~/.saphan/config.toml (mode 0600)
-      --skill                        Print embedded Gemini App SKILL.md (offline, no repo clone needed)
+      --skill [name|--list]          Print embedded Gemini App SKILL.md (saphan, saphan-orchestrator)
       --enable                       Install and start ~/Library/LaunchAgents/com.noyzilla.saphan.plist
       --disable                      Stop active jobs, unload LaunchAgent, and remove /tmp/saphan-<uid>
   -V, --version                      Print saphan version
@@ -899,9 +941,35 @@ mod tests {
         assert_eq!(parse_cli_args(&[]).unwrap(), CliAction::Status);
         assert_eq!(
             parse_cli_args(&vec_s(&["--skill"])).unwrap(),
-            CliAction::Skill
+            CliAction::Skill { name: None }
         );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--skill", "saphan"])).unwrap(),
+            CliAction::Skill {
+                name: Some("saphan".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--skill", "saphan-orchestrator"])).unwrap(),
+            CliAction::Skill {
+                name: Some("saphan-orchestrator".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--skill=saphan-orchestrator"])).unwrap(),
+            CliAction::Skill {
+                name: Some("saphan-orchestrator".to_string())
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--skill", "--list"])).unwrap(),
+            CliAction::Skill {
+                name: Some("--list".to_string())
+            }
+        );
+        assert!(parse_cli_args(&vec_s(&["--skill", "unknown"])).is_err());
         assert!(EMBEDDED_GEMINI_SKILL.contains("name: saphan"));
+        assert!(EMBEDDED_ORCHESTRATOR_SKILL.contains("name: saphan-orchestrator"));
 
         assert_eq!(
             parse_cli_args(&vec_s(&["ls", "-la"])).unwrap(),

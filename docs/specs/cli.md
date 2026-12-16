@@ -58,7 +58,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
 - `saphan --enable` — Write `~/Library/LaunchAgents/com.noyzilla.saphan.plist` and start daemon via `launchctl`.
 - `saphan --disable` — Terminate active jobs/sessions, bootout/remove LaunchAgent plist, and clean `/tmp/saphan-<uid>/`.
 - `saphan --init-config [--force|-f]` — Write starter `~/.saphan/config.toml` with mode `0600`.
-- `saphan --skill` — Print the embedded `SKILL.md` (`include_str!`) to `stdout` and exit `0` so machines with only `/usr/local/bin/saphan` installed can register the Gemini App skill offline without cloning the repository.
+- `saphan --skill [saphan|saphan-orchestrator|--list]` — Print the embedded `SKILL.md` (`include_str!`) to `stdout` (`saphan` by default, or `saphan-orchestrator`, or `--list`) and exit `0` so machines with only `/usr/local/bin/saphan` installed can register Gemini App skills offline without cloning the repository.
 - `saphan --daemon` — Foreground daemon loop invoked by `launchd`.
 - `saphan -V | --version` — Print `saphan <version>`.
 - `saphan -h | --help` — Print comprehensive CLI reference and TOML examples.

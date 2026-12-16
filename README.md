@@ -17,19 +17,21 @@ saphan --status
 
 ## Gemini App Skill Setup
 
-Install the embedded `saphan` skill into each Google account's Gemini App Skills once (works offline directly from `/usr/local/bin/saphan` without cloning this repository):
+Install the embedded `saphan` and `saphan-orchestrator` skills into each Google account's Gemini App Skills once (works offline directly from `/usr/local/bin/saphan` without cloning this repository):
 
 - **Via AI (Recommended):** Paste into a **Gemini App** chat:
   ```text
-  Run `/usr/local/bin/saphan --skill` and set up "saphan" in Gemini Skills using its exact output (update if it already exists, and ensure it is enabled).
+  Run `/usr/local/bin/saphan --skill` and `/usr/local/bin/saphan --skill saphan-orchestrator`, and set up both "saphan" and "saphan-orchestrator" in Gemini Skills using their exact outputs (update if they already exist, and ensure both are enabled).
   ```
 - **Manual UI:** Copy to your macOS clipboard and paste into Gemini App **Skills Manager**:
   ```sh
   saphan --skill | pbcopy
+  saphan --skill saphan-orchestrator | pbcopy
   ```
-  Or export as a file:
+  Or export as files (or list embedded skills with `saphan --skill --list`):
   ```sh
-  saphan --skill > /tmp/SKILL.md
+  saphan --skill > /tmp/saphan-SKILL.md
+  saphan --skill saphan-orchestrator > /tmp/saphan-orchestrator-SKILL.md
   ```
 
 ## Quick Usage

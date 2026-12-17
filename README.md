@@ -17,9 +17,13 @@ saphan --status
 
 ## Gemini App Skill Setup
 
-Install the embedded `saphan` and `saphan-orchestrator` skills into each Google account's Gemini App Skills once (works offline directly from `/usr/local/bin/saphan` without cloning this repository):
+Install the `saphan` and `saphan-orchestrator` skills into each Google account's Gemini App Skills once:
 
-- **Via AI (Recommended):** Paste into a **Gemini App** chat:
+- **Via AI from GitHub (Recommended — no repo clone or binary needed):** Paste into a **Gemini App** chat:
+  ```text
+  Fetch docs/howto/gemini-skill/SKILL.md and docs/howto/saphan-orchestrator-skill/SKILL.md from GitHub repo noyzilla/saphan (main branch) and set up "saphan" and "saphan-orchestrator" in Gemini Skills (update if they already exist, and ensure both are enabled). Verify the saved skill contents match the source files.
+  ```
+- **Via AI from Installed Binary (Offline / Version-Locked):** Paste into a **Gemini App** chat:
   ```text
   Run `/usr/local/bin/saphan --skill` and `/usr/local/bin/saphan --skill saphan-orchestrator`, and set up both "saphan" and "saphan-orchestrator" in Gemini Skills using their exact outputs (update if they already exist, and ensure both are enabled).
   ```

@@ -4,6 +4,15 @@ All notable changes to `saphan` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Wait, Dependency Chaining & Service Tagging (`cli`, `daemon`, `ipc`)**: Added `--wait <id|name|any|all> [-t <dur>] [--tail <lines>]` (`Opcode 0x0A`), `--after <id|name>` for detached job chaining, and `--service` to tag long-lived background services so `--wait all` and `IDLE`/`RUNNING` summaries ignore them (`src/cli.rs`, `src/daemon.rs`, `src/ipc.rs`, `docs/specs/cli.md`, `docs/specs/daemon.md`).
+- **MIT License & Skill Docs (`docs`)**: Added MIT `LICENSE` and GitHub AI self-install option for Gemini App skills (`LICENSE`, `README.md`, `docs/howto/gemini-skill/SKILL.md`, `docs/howto/saphan-orchestrator-skill/SKILL.md`).
+
+### Changed
+- **Single-Name CLI Flag Contract (`cli`)**: Standardized flags to single canonical names (`--ps`, `--logs --tail`, `--wait`, `--attach`, `--kill`, `-C`/`--dir`) and removed legacy aliases (`--jobs`, `--cwd`, `--pwd`, `-n`); bumped IPC `PROTO_VERSION` from `2` to `3` (`src/cli.rs`, `src/ipc.rs`, `docs/specs/cli.md`).
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

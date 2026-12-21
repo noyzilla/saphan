@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +15,7 @@ use crate::ipc::{
     create_fifo, ensure_ipc_tree, ignore_sigpipe, open_fifo_raw, set_fd_blocking,
     verify_secure_dir, RawFdGuard, RequestFrame, StatusFrame, StatusTag, CTL_PING_BYTE,
 };
-use crate::policy::{EvalDecision, PolicyConfig};
+use crate::policy::{parse_timeout_spec, EvalDecision, PolicyConfig};
 use crate::ssh::{build_remote_ssh_args, SshOptions};
 
 pub const ENV_INTERNAL_MARKER: &str = "SAPHAN_INTERNAL";
@@ -60,6 +60,7 @@ struct ActiveFgJob {
 struct DetachedSessionEntry {
     job_id: String,
     name: String,
+    service: bool,
     target: String,
     pid: u32,
     pgid: i32,
@@ -106,6 +107,7 @@ struct SharedState {
     fg_jobs: BTreeMap<String, ActiveFgJob>,
     detached: BTreeMap<String, Arc<Mutex<DetachedSessionEntry>>>,
     detached_order: VecDeque<String>,
+    notifier: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl SharedState {
@@ -115,7 +117,36 @@ impl SharedState {
             fg_jobs: BTreeMap::new(),
             detached: BTreeMap::new(),
             detached_order: VecDeque::new(),
+            notifier: Arc::new((Mutex::new(0u64), Condvar::new())),
         }
+    }
+
+    fn notify_change(&self) {
+        notify_state_change(&self.notifier);
+    }
+
+    fn non_service_running_count(&self) -> usize {
+        self.detached
+            .values()
+            .filter(|entry| {
+                entry
+                    .lock()
+                    .map(|g| !g.finished && !g.service)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    fn service_running_count(&self) -> usize {
+        self.detached
+            .values()
+            .filter(|entry| {
+                entry
+                    .lock()
+                    .map(|g| !g.finished && g.service)
+                    .unwrap_or(false)
+            })
+            .count()
     }
 
     fn find_detached(&self, selector: &str) -> Option<Arc<Mutex<DetachedSessionEntry>>> {
@@ -424,6 +455,8 @@ fn handle_job(
         ),
         RequestFrame::ExecDetach {
             name,
+            after,
+            service,
             target,
             cwd,
             timeout,
@@ -435,6 +468,8 @@ fn handle_job(
             shutdown_flag,
             job_id,
             &name,
+            &after,
+            service,
             &target,
             Path::new(&cwd),
             &timeout,
@@ -467,6 +502,20 @@ fn handle_job(
             handle_logs_follow(state, shutdown_flag, &selector, 0, out_w, err_w, ctl_w)
         }
         RequestFrame::Kill { selector } => handle_kill(cfg, state, &selector, out_w, err_w, ctl_w),
+        RequestFrame::Wait {
+            selector,
+            timeout,
+            tail_lines,
+        } => handle_wait(
+            state,
+            shutdown_flag,
+            &selector,
+            &timeout,
+            tail_lines,
+            out_w,
+            err_w,
+            ctl_w,
+        ),
     }
 }
 
@@ -546,6 +595,7 @@ fn handle_exec_fg(
     let log_entry = Arc::new(Mutex::new(DetachedSessionEntry {
         job_id: job_id.to_string(),
         name: String::new(),
+        service: false,
         target: target_label.clone(),
         pid,
         pgid,
@@ -684,6 +734,8 @@ fn handle_exec_detach(
     shutdown_flag: &Arc<AtomicBool>,
     job_id: &str,
     name: &str,
+    after: &str,
+    service: bool,
     target: &str,
     cwd: &Path,
     timeout_override: &str,
@@ -734,6 +786,57 @@ fn handle_exec_detach(
         }
     }
 
+    let clean_after = after.trim().to_string();
+    let dep_entry = if !clean_after.is_empty() {
+        let found = state
+            .lock()
+            .ok()
+            .and_then(|st| st.find_detached(&clean_after));
+        let Some(dep) = found else {
+            let msg = format!("no active or retained job matching --after {clean_after:?}");
+            let _ = writeln!(err_w, "saphan: {msg}");
+            drop(out_w);
+            drop(err_w);
+            let _ = ctl_w.write_all(
+                &StatusFrame {
+                    exit_code: 126,
+                    tag: StatusTag::Rejected,
+                    message: msg,
+                }
+                .encode(),
+            );
+            return;
+        };
+        let (dep_finished, dep_exit) = dep
+            .lock()
+            .map(|g| (g.finished, g.exit_code.unwrap_or(1)))
+            .unwrap_or((true, 1));
+        if dep_finished && dep_exit != 0 {
+            let msg = format!(
+                "dependency --after {clean_after:?} already finished with exit code {dep_exit}"
+            );
+            let _ = writeln!(err_w, "saphan: {msg}");
+            drop(out_w);
+            drop(err_w);
+            let _ = ctl_w.write_all(
+                &StatusFrame {
+                    exit_code: 126,
+                    tag: StatusTag::Rejected,
+                    message: msg,
+                }
+                .encode(),
+            );
+            return;
+        }
+        if dep_finished {
+            None
+        } else {
+            Some(dep)
+        }
+    } else {
+        None
+    };
+
     let target_label = if target.trim().is_empty() {
         "local".to_string()
     } else if target.trim().starts_with('@') {
@@ -765,6 +868,177 @@ fn handle_exec_detach(
         }
     };
 
+    let label_disp = if clean_name.is_empty() {
+        job_id.to_string()
+    } else {
+        format!("{clean_name} ({job_id})")
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let started_at = Instant::now();
+    let notifier = state
+        .lock()
+        .map(|st| Arc::clone(&st.notifier))
+        .unwrap_or_else(|_| Arc::new((Mutex::new(0u64), Condvar::new())));
+
+    if let Some(dep) = dep_entry {
+        let entry = Arc::new(Mutex::new(DetachedSessionEntry {
+            job_id: job_id.to_string(),
+            name: clean_name.clone(),
+            service,
+            target: target_label.clone(),
+            pid: 0,
+            pgid: 0,
+            argv: argv.to_vec(),
+            started_at,
+            finished_at: None,
+            finished: false,
+            exit_code: None,
+            status_label: "queued".to_string(),
+            cancel_flag: Arc::clone(&cancel_flag),
+            ring: VecDeque::with_capacity(16 * 1024),
+            viewers: Vec::new(),
+        }));
+
+        if let Ok(mut st) = state.lock() {
+            st.detached.insert(job_id.to_string(), Arc::clone(&entry));
+            st.detached_order.push_back(job_id.to_string());
+            st.prune_finished_detached();
+            st.notify_change();
+        }
+
+        let _ = writeln!(
+            out_w,
+            "detached session queued: {label_disp} [after={clean_after}]"
+        );
+        drop(out_w);
+        drop(err_w);
+        let _ = ctl_w.write_all(&StatusFrame::ok(0).encode());
+        drop(ctl_w);
+
+        broadcast_watch(
+            &cfg.ipc_dir,
+            &format!("QUEUE  {target_label} [{label_disp} after={clean_after}] $ {cmd_preview}"),
+        );
+
+        let bg_cfg = Arc::clone(cfg);
+        let bg_state = Arc::clone(state);
+        let bg_shutdown = Arc::clone(shutdown_flag);
+        let bg_id = job_id.to_string();
+        thread::spawn(move || {
+            let mut seen_seq = notifier.0.lock().map(|g| *g).unwrap_or(0);
+            let proceed = loop {
+                if bg_shutdown.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+                    if let Ok(mut g) = entry.lock() {
+                        g.mark_finished(137, "killed");
+                    }
+                    notify_state_change(&notifier);
+                    broadcast_watch(
+                        &bg_cfg.ipc_dir,
+                        &format!("KILL   {target_label} [bg:{bg_id}] cancelled while queued $ {cmd_preview}"),
+                    );
+                    break false;
+                }
+                let dep_status = dep
+                    .lock()
+                    .map(|g| (g.finished, g.exit_code.unwrap_or(1)))
+                    .unwrap_or((true, 1));
+                if dep_status.0 {
+                    if dep_status.1 == 0 {
+                        break true;
+                    }
+                    if let Ok(mut g) = entry.lock() {
+                        g.mark_finished(125, "cancelled");
+                    }
+                    notify_state_change(&notifier);
+                    broadcast_watch(
+                        &bg_cfg.ipc_dir,
+                        &format!("EXIT   {target_label} [bg:{bg_id}] cancelled (after={clean_after} exit={}) $ {cmd_preview}", dep_status.1),
+                    );
+                    break false;
+                }
+                if let Ok(guard) = notifier.0.lock() {
+                    if *guard == seen_seq {
+                        let (g, _) = notifier
+                            .1
+                            .wait_timeout(guard, Duration::from_millis(200))
+                            .unwrap_or_else(|e| e.into_inner());
+                        seen_seq = *g;
+                    } else {
+                        seen_seq = *guard;
+                    }
+                }
+            };
+            if !proceed {
+                if let Ok(mut st) = bg_state.lock() {
+                    st.prune_finished_detached();
+                }
+                return;
+            }
+
+            let mut child =
+                match spawn_evaluated_command(&bg_cfg, &decision, Stdio::piped(), Stdio::piped()) {
+                    Ok(c) => c,
+                    Err((code, msg)) => {
+                        if let Ok(mut g) = entry.lock() {
+                            g.push_output(format!("saphan: {msg}\n").as_bytes());
+                            g.mark_finished(code, "failed");
+                        }
+                        notify_state_change(&notifier);
+                        if let Ok(mut st) = bg_state.lock() {
+                            st.prune_finished_detached();
+                        }
+                        broadcast_watch(
+                            &bg_cfg.ipc_dir,
+                            &format!(
+                            "EXIT   {target_label} [bg:{bg_id}] failed code={code} $ {cmd_preview}"
+                        ),
+                        );
+                        return;
+                    }
+                };
+
+            let pid = child.id();
+            let pgid = pid as i32;
+            let run_started = Instant::now();
+            if let Ok(mut g) = entry.lock() {
+                g.pid = pid;
+                g.pgid = pgid;
+                g.started_at = run_started;
+                g.status_label = "running".to_string();
+            }
+            notify_state_change(&notifier);
+            if let Some(child_out) = child.stdout.take() {
+                let entry_out = Arc::clone(&entry);
+                thread::spawn(move || pump_pipe_to_session(child_out, entry_out));
+            }
+            if let Some(child_err) = child.stderr.take() {
+                let entry_err = Arc::clone(&entry);
+                thread::spawn(move || pump_pipe_to_session(child_err, entry_err));
+            }
+            broadcast_watch(
+                &bg_cfg.ipc_dir,
+                &format!("DETACH {target_label} [{label_disp} pid={pid}] $ {cmd_preview}"),
+            );
+            supervise_detached_child(
+                bg_cfg,
+                bg_state,
+                bg_shutdown,
+                entry,
+                notifier,
+                cancel_flag,
+                child,
+                pgid,
+                run_started,
+                decision.detached_timeout,
+                target_label,
+                bg_id,
+                cmd_preview,
+            );
+        });
+        return;
+    }
+
     let mut child = match spawn_evaluated_command(cfg, &decision, Stdio::piped(), Stdio::piped()) {
         Ok(c) => c,
         Err((code, msg)) => {
@@ -785,12 +1059,11 @@ fn handle_exec_detach(
 
     let pid = child.id();
     let pgid = pid as i32;
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let started_at = Instant::now();
 
     let entry = Arc::new(Mutex::new(DetachedSessionEntry {
         job_id: job_id.to_string(),
         name: clean_name.clone(),
+        service,
         target: target_label.clone(),
         pid,
         pgid,
@@ -809,6 +1082,7 @@ fn handle_exec_detach(
         st.detached.insert(job_id.to_string(), Arc::clone(&entry));
         st.detached_order.push_back(job_id.to_string());
         st.prune_finished_detached();
+        st.notify_change();
     }
 
     if let Some(child_out) = child.stdout.take() {
@@ -820,12 +1094,11 @@ fn handle_exec_detach(
         thread::spawn(move || pump_pipe_to_session(child_err, entry_err));
     }
 
-    let label_disp = if clean_name.is_empty() {
-        job_id.to_string()
-    } else {
-        format!("{clean_name} ({job_id})")
-    };
-    let _ = writeln!(out_w, "detached session started: {label_disp} [pid={pid}]");
+    let mode_tag = if service { " service" } else { "" };
+    let _ = writeln!(
+        out_w,
+        "detached{mode_tag} session started: {label_disp} [pid={pid}]"
+    );
     drop(out_w);
     drop(err_w);
     let _ = ctl_w.write_all(&StatusFrame::ok(0).encode());
@@ -843,35 +1116,76 @@ fn handle_exec_detach(
     let max_dur = decision.detached_timeout;
 
     thread::spawn(move || {
-        let deadline = max_dur.map(|d| started_at + d);
-        let (code, label) = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break (exit_status_code(st), "exited"),
-                Ok(None) => {}
-                Err(_) => break (1, "failed"),
-            }
-            if bg_shutdown.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
-                terminate_process_group(&mut child, pgid);
-                break (137, "killed");
-            }
-            if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                terminate_process_group(&mut child, pgid);
-                break (137, "timed_out");
-            }
-            thread::sleep(Duration::from_millis(30));
-        };
-
-        if let Ok(mut g) = entry.lock() {
-            g.mark_finished(code, label);
-        }
-        if let Ok(mut st) = bg_state.lock() {
-            st.prune_finished_detached();
-        }
-        broadcast_watch(
-            &bg_cfg.ipc_dir,
-            &format!("EXIT   {target_label} [bg:{bg_id}] {label} code={code} $ {cmd_preview}"),
+        supervise_detached_child(
+            bg_cfg,
+            bg_state,
+            bg_shutdown,
+            entry,
+            notifier,
+            cancel_flag,
+            child,
+            pgid,
+            started_at,
+            max_dur,
+            target_label,
+            bg_id,
+            cmd_preview,
         );
     });
+}
+
+fn notify_state_change(notifier: &Arc<(Mutex<u64>, Condvar)>) {
+    if let Ok(mut seq) = notifier.0.lock() {
+        *seq = seq.wrapping_add(1);
+        notifier.1.notify_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise_detached_child(
+    bg_cfg: Arc<DaemonConfig>,
+    bg_state: Arc<Mutex<SharedState>>,
+    bg_shutdown: Arc<AtomicBool>,
+    entry: Arc<Mutex<DetachedSessionEntry>>,
+    notifier: Arc<(Mutex<u64>, Condvar)>,
+    cancel_flag: Arc<AtomicBool>,
+    mut child: Child,
+    pgid: i32,
+    started_at: Instant,
+    max_dur: Option<Duration>,
+    target_label: String,
+    bg_id: String,
+    cmd_preview: String,
+) {
+    let deadline = max_dur.map(|d| started_at + d);
+    let (code, label) = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break (exit_status_code(st), "exited"),
+            Ok(None) => {}
+            Err(_) => break (1, "failed"),
+        }
+        if bg_shutdown.load(Ordering::Relaxed) || cancel_flag.load(Ordering::Relaxed) {
+            terminate_process_group(&mut child, pgid);
+            break (137, "killed");
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            terminate_process_group(&mut child, pgid);
+            break (137, "timed_out");
+        }
+        thread::sleep(Duration::from_millis(30));
+    };
+
+    if let Ok(mut g) = entry.lock() {
+        g.mark_finished(code, label);
+    }
+    notify_state_change(&notifier);
+    if let Ok(mut st) = bg_state.lock() {
+        st.prune_finished_detached();
+    }
+    broadcast_watch(
+        &bg_cfg.ipc_dir,
+        &format!("EXIT   {target_label} [bg:{bg_id}] {label} code={code} $ {cmd_preview}"),
+    );
 }
 
 fn pump_pipe_to_session<R: Read>(mut reader: R, entry: Arc<Mutex<DetachedSessionEntry>>) {
@@ -1095,13 +1409,13 @@ fn handle_jobs_table(
         } else {
             let _ = writeln!(
                 out_w,
-                "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} COMMAND",
+                "{:<22} {:<14} {:<8} {:<8} {:<10} {:<12} {:<14} COMMAND",
                 "JOB ID", "NAME", "MODE", "PID", "TARGET", "STATE", "ELAPSED"
             );
             for j in st.fg_jobs.values() {
                 let _ = writeln!(
                     out_w,
-                    "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} {}",
+                    "{:<22} {:<14} {:<8} {:<8} {:<10} {:<12} {:<14} {}",
                     j.job_id,
                     "-",
                     "fg",
@@ -1112,10 +1426,13 @@ fn handle_jobs_table(
                     j.argv.join(" ")
                 );
             }
+            let running = st.non_service_running_count();
+            let services = st.service_running_count();
             for id in &st.detached_order {
                 if let Some(entry) = st.detached.get(id) {
                     if let Ok(g) = entry.lock() {
                         let name_disp = if g.name.is_empty() { "-" } else { &g.name };
+                        let mode_disp = if g.service { "service" } else { "detach" };
                         let state_disp = match g.exit_code {
                             Some(c) if g.finished => format!("{}({c})", g.status_label),
                             _ => g.status_label.clone(),
@@ -1127,10 +1444,10 @@ fn handle_jobs_table(
                             .as_secs();
                         let _ = writeln!(
                             out_w,
-                            "{:<22} {:<14} {:<6} {:<8} {:<10} {:<10} {:<14} {}",
+                            "{:<22} {:<14} {:<8} {:<8} {:<10} {:<12} {:<14} {}",
                             g.job_id,
                             name_disp,
-                            "detach",
+                            mode_disp,
                             g.pid,
                             g.target,
                             state_disp,
@@ -1140,6 +1457,11 @@ fn handle_jobs_table(
                     }
                 }
             }
+            let _ = writeln!(
+                out_w,
+                "RUNNING: {running}  SERVICES: {services}  IDLE: {}",
+                running == 0
+            );
         }
     }
     drop(out_w);
@@ -1312,6 +1634,341 @@ fn handle_logs_follow(
     let _ = ctl_w.write_all(&StatusFrame::ok(0).encode());
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_wait(
+    state: &Arc<Mutex<SharedState>>,
+    shutdown_flag: &Arc<AtomicBool>,
+    selector: &str,
+    timeout_raw: &str,
+    tail_lines: u32,
+    mut out_w: File,
+    mut err_w: File,
+    mut ctl_w: File,
+) {
+    let sel = selector.trim();
+    let max_wait = match timeout_raw.trim() {
+        "" | "0" => None,
+        raw => match parse_timeout_spec(raw) {
+            Ok(d) => d,
+            Err(msg) => {
+                let _ = writeln!(err_w, "saphan: {msg}");
+                drop(out_w);
+                drop(err_w);
+                let _ = ctl_w.write_all(
+                    &StatusFrame {
+                        exit_code: 2,
+                        tag: StatusTag::Rejected,
+                        message: msg,
+                    }
+                    .encode(),
+                );
+                return;
+            }
+        },
+    };
+    let deadline = max_wait.map(|d| Instant::now() + d);
+
+    let (notifier, single_target, initial_finished_ids) = match state.lock() {
+        Ok(st) => {
+            let n = Arc::clone(&st.notifier);
+            if sel == "any" || sel == "all" {
+                let fin_ids: std::collections::BTreeSet<String> = st
+                    .detached
+                    .iter()
+                    .filter(|(_, e)| e.lock().map(|g| g.finished && !g.service).unwrap_or(false))
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                (n, None, fin_ids)
+            } else {
+                match st.find_detached(sel) {
+                    Some(e) => (n, Some(e), std::collections::BTreeSet::new()),
+                    None => {
+                        let msg =
+                            format!("no active or retained detached session matching {sel:?}");
+                        let _ = writeln!(err_w, "saphan: {msg}");
+                        drop(out_w);
+                        drop(err_w);
+                        let _ = ctl_w.write_all(
+                            &StatusFrame {
+                                exit_code: 1,
+                                tag: StatusTag::Failed,
+                                message: msg,
+                            }
+                            .encode(),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            let _ = ctl_w.write_all(
+                &StatusFrame {
+                    exit_code: 1,
+                    tag: StatusTag::Failed,
+                    message: "internal state lock poisoned".to_string(),
+                }
+                .encode(),
+            );
+            return;
+        }
+    };
+
+    let mut seen_seq = notifier.0.lock().map(|g| *g).unwrap_or(0);
+    let wait_outcome = loop {
+        if shutdown_flag.load(Ordering::Relaxed) {
+            break WaitOutcome::Timeout;
+        }
+
+        if let Some(ref target_entry) = single_target {
+            let info = target_entry.lock().ok().map(|g| {
+                let elapsed = g
+                    .finished_at
+                    .unwrap_or_else(Instant::now)
+                    .saturating_duration_since(g.started_at)
+                    .as_secs();
+                (
+                    g.finished,
+                    g.job_id.clone(),
+                    g.name.clone(),
+                    g.status_label.clone(),
+                    g.exit_code,
+                    elapsed,
+                    if g.finished && tail_lines > 0 {
+                        let snap = g.snapshot_bytes();
+                        tail_byte_lines(&snap, tail_lines as usize).to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            });
+            if let Some((true, job_id, name, status_label, exit_code, elapsed, tail)) = info {
+                let (running, services) = state
+                    .lock()
+                    .map(|st| (st.non_service_running_count(), st.service_running_count()))
+                    .unwrap_or((0, 0));
+                let code = exit_code.unwrap_or(0);
+                break WaitOutcome::Done {
+                    exit_code: code,
+                    report_exit: code,
+                    state_label: status_label,
+                    job_id,
+                    name,
+                    elapsed_secs: elapsed,
+                    running,
+                    services,
+                    tail,
+                };
+            }
+        } else if let Ok(st) = state.lock() {
+            let running = st.non_service_running_count();
+            let services = st.service_running_count();
+            if sel == "all" && running == 0 {
+                break WaitOutcome::Done {
+                    exit_code: 0,
+                    report_exit: 0,
+                    state_label: "idle".to_string(),
+                    job_id: "-".to_string(),
+                    name: "-".to_string(),
+                    elapsed_secs: 0,
+                    running: 0,
+                    services,
+                    tail: Vec::new(),
+                };
+            }
+            if sel == "any" {
+                let newly_finished = st.detached_order.iter().rev().find_map(|id| {
+                    if initial_finished_ids.contains(id) {
+                        return None;
+                    }
+                    let e = st.detached.get(id)?;
+                    let g = e.lock().ok()?;
+                    if g.finished && !g.service {
+                        let elapsed = g
+                            .finished_at
+                            .unwrap_or_else(Instant::now)
+                            .saturating_duration_since(g.started_at)
+                            .as_secs();
+                        let tail = if tail_lines > 0 {
+                            let snap = g.snapshot_bytes();
+                            tail_byte_lines(&snap, tail_lines as usize).to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        Some((
+                            g.job_id.clone(),
+                            g.name.clone(),
+                            g.status_label.clone(),
+                            g.exit_code.unwrap_or(0),
+                            elapsed,
+                            tail,
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((job_id, name, status_label, code, elapsed, tail)) = newly_finished {
+                    break WaitOutcome::Done {
+                        exit_code: 0,
+                        report_exit: code,
+                        state_label: status_label,
+                        job_id,
+                        name,
+                        elapsed_secs: elapsed,
+                        running,
+                        services,
+                        tail,
+                    };
+                }
+                if running == 0 {
+                    break WaitOutcome::Done {
+                        exit_code: 0,
+                        report_exit: 0,
+                        state_label: "idle".to_string(),
+                        job_id: "-".to_string(),
+                        name: "-".to_string(),
+                        elapsed_secs: 0,
+                        running: 0,
+                        services,
+                        tail: Vec::new(),
+                    };
+                }
+            }
+        }
+
+        if let Some(dl) = deadline {
+            if Instant::now() >= dl {
+                break WaitOutcome::Timeout;
+            }
+        }
+
+        let wait_slice = match deadline {
+            Some(dl) => dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(120)),
+            None => Duration::from_millis(120),
+        };
+        if let Ok(guard) = notifier.0.lock() {
+            if *guard == seen_seq {
+                let (g, _) = notifier
+                    .1
+                    .wait_timeout(guard, wait_slice)
+                    .unwrap_or_else(|e| e.into_inner());
+                seen_seq = *g;
+            } else {
+                seen_seq = *guard;
+            }
+        }
+        // Check if client detached via Ctrl+C; never kill any background session.
+        if ctl_w.write_all(&[CTL_PING_BYTE]).is_err() || ctl_w.flush().is_err() {
+            return;
+        }
+    };
+
+    match wait_outcome {
+        WaitOutcome::Done {
+            exit_code,
+            report_exit,
+            state_label,
+            job_id,
+            name,
+            elapsed_secs,
+            running,
+            services,
+            tail,
+        } => {
+            let name_disp = if name.is_empty() { "-" } else { &name };
+            let _ = writeln!(out_w, "STATE: {state_label}");
+            let _ = writeln!(out_w, "JOB: {job_id}");
+            let _ = writeln!(out_w, "NAME: {name_disp}");
+            let _ = writeln!(out_w, "EXIT: {report_exit}");
+            let _ = writeln!(out_w, "ELAPSED: {}", format_duration_human(elapsed_secs));
+            let _ = writeln!(
+                out_w,
+                "RUNNING: {running}  SERVICES: {services}  IDLE: {}",
+                running == 0
+            );
+            if !tail.is_empty() {
+                let _ = writeln!(out_w, "TAIL:");
+                let _ = out_w.write_all(&tail);
+                if tail.last() != Some(&b'\n') {
+                    let _ = writeln!(out_w);
+                }
+            }
+            drop(out_w);
+            drop(err_w);
+            let _ = ctl_w.write_all(&StatusFrame::ok(exit_code).encode());
+        }
+        WaitOutcome::Timeout => {
+            let (running, services) = state
+                .lock()
+                .map(|st| (st.non_service_running_count(), st.service_running_count()))
+                .unwrap_or((0, 0));
+            let _ = writeln!(out_w, "STATE: timeout");
+            if let Some(ref target_entry) = single_target {
+                if let Ok(g) = target_entry.lock() {
+                    let name_disp = if g.name.is_empty() { "-" } else { &g.name };
+                    let elapsed = g
+                        .finished_at
+                        .unwrap_or_else(Instant::now)
+                        .saturating_duration_since(g.started_at)
+                        .as_secs();
+                    let _ = writeln!(out_w, "JOB: {}", g.job_id);
+                    let _ = writeln!(out_w, "NAME: {name_disp}");
+                    let _ = writeln!(out_w, "ELAPSED: {}", format_duration_human(elapsed));
+                    let _ = writeln!(
+                        out_w,
+                        "RUNNING: {running}  SERVICES: {services}  IDLE: {}",
+                        running == 0
+                    );
+                    if tail_lines > 0 {
+                        let snap = g.snapshot_bytes();
+                        let sliced = tail_byte_lines(&snap, tail_lines as usize);
+                        if !sliced.is_empty() {
+                            let _ = writeln!(out_w, "TAIL:");
+                            let _ = out_w.write_all(sliced);
+                            if sliced.last() != Some(&b'\n') {
+                                let _ = writeln!(out_w);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let _ = writeln!(
+                    out_w,
+                    "RUNNING: {running}  SERVICES: {services}  IDLE: {}",
+                    running == 0
+                );
+            }
+            drop(out_w);
+            drop(err_w);
+            let _ = ctl_w.write_all(
+                &StatusFrame {
+                    exit_code: 124,
+                    tag: StatusTag::TimedOut,
+                    message: String::new(),
+                }
+                .encode(),
+            );
+        }
+    }
+}
+
+enum WaitOutcome {
+    Done {
+        exit_code: i32,
+        report_exit: i32,
+        state_label: String,
+        job_id: String,
+        name: String,
+        elapsed_secs: u64,
+        running: usize,
+        services: usize,
+        tail: Vec<u8>,
+    },
+    Timeout,
+}
+
 fn handle_kill(
     cfg: &Arc<DaemonConfig>,
     state: &Arc<Mutex<SharedState>>,
@@ -1345,6 +2002,9 @@ fn handle_kill(
                     });
                 }
             }
+        }
+        if !killed.is_empty() {
+            st.notify_change();
         }
     }
 
@@ -1684,6 +2344,8 @@ allow = [
             &td.ipc_dir,
             &RequestFrame::ExecDetach {
                 name: "bg-worker".to_string(),
+                after: String::new(),
+                service: false,
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
                 timeout: String::new(),
@@ -1740,6 +2402,8 @@ allow = [
             &td.ipc_dir,
             &RequestFrame::ExecDetach {
                 name: "follow-worker".to_string(),
+                after: String::new(),
+                service: false,
                 target: String::new(),
                 cwd: td.ws_dir.display().to_string(),
                 timeout: String::new(),
@@ -1888,6 +2552,164 @@ allow = [
         assert_eq!(fg_st.exit_code, 4);
         assert_eq!(String::from_utf8_lossy(&fg_out), "FG1\nFG2\nFG3_LIVE\n");
         assert_eq!(String::from_utf8_lossy(&fg_err), "FG_ERR\n");
+    }
+
+    #[test]
+    fn wait_after_and_service_work_end_to_end() {
+        let toml_cfg = r#"
+allowed_dirs = ["~/Workspaces"]
+[hosts.local]
+inherit_defaults = false
+allow = [
+  { cmd = "sh", timeout = "10s" },
+]
+"#;
+        let td = TestDaemon::start(toml_cfg, |_| {});
+
+        // Launch a long-lived service (excluded from --wait all and IDLE)
+        let mut s_out = Vec::new();
+        let mut s_err = Vec::new();
+        let s_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::ExecDetach {
+                name: "dev-svc".to_string(),
+                after: String::new(),
+                service: true,
+                target: String::new(),
+                cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
+                env: Vec::new(),
+                argv: vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()],
+            },
+            None,
+            &mut s_out,
+            &mut s_err,
+        )
+        .expect("start service");
+        assert_eq!(s_st.exit_code, 0);
+
+        // Launch step1 then chain step2 via --after step1
+        let mut b1_out = Vec::new();
+        let mut b1_err = Vec::new();
+        let b1_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::ExecDetach {
+                name: "step1".to_string(),
+                after: String::new(),
+                service: false,
+                target: String::new(),
+                cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
+                env: Vec::new(),
+                argv: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "sleep 0.2; printf 'STEP1-OK\\n'".to_string(),
+                ],
+            },
+            None,
+            &mut b1_out,
+            &mut b1_err,
+        )
+        .expect("start step1");
+        assert_eq!(b1_st.exit_code, 0);
+
+        let mut b2_out = Vec::new();
+        let mut b2_err = Vec::new();
+        let b2_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::ExecDetach {
+                name: "step2".to_string(),
+                after: "step1".to_string(),
+                service: false,
+                target: String::new(),
+                cwd: td.ws_dir.display().to_string(),
+                timeout: String::new(),
+                env: Vec::new(),
+                argv: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf 'STEP2-DONE\\n'".to_string(),
+                ],
+            },
+            None,
+            &mut b2_out,
+            &mut b2_err,
+        )
+        .expect("queue step2");
+        assert_eq!(b2_st.exit_code, 0);
+        assert!(String::from_utf8_lossy(&b2_out).contains("queued"));
+
+        // Wait on all non-service jobs (ignores dev-svc!)
+        let mut w_out = Vec::new();
+        let mut w_err = Vec::new();
+        let w_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::Wait {
+                selector: "all".to_string(),
+                timeout: "5s".to_string(),
+                tail_lines: 20,
+            },
+            None,
+            &mut w_out,
+            &mut w_err,
+        )
+        .expect("wait all");
+        assert_eq!(w_st.exit_code, 0);
+        let w_str = String::from_utf8_lossy(&w_out);
+        assert!(w_str.contains("IDLE: true"), "got: {w_str}");
+        assert!(w_str.contains("SERVICES: 1"), "got: {w_str}");
+
+        // Wait on step2 returns EXIT: 0 and tail containing STEP2-DONE
+        let mut w2_out = Vec::new();
+        let mut w2_err = Vec::new();
+        let w2_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::Wait {
+                selector: "step2".to_string(),
+                timeout: "5s".to_string(),
+                tail_lines: 10,
+            },
+            None,
+            &mut w2_out,
+            &mut w2_err,
+        )
+        .expect("wait step2");
+        assert_eq!(w2_st.exit_code, 0);
+        let w2_str = String::from_utf8_lossy(&w2_out);
+        assert!(w2_str.contains("EXIT: 0"), "got: {w2_str}");
+        assert!(w2_str.contains("STEP2-DONE"), "got: {w2_str}");
+
+        // Wait timeout on running service returns exit code 124
+        let mut wt_out = Vec::new();
+        let mut wt_err = Vec::new();
+        let wt_st = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::Wait {
+                selector: "dev-svc".to_string(),
+                timeout: "150ms".to_string(),
+                tail_lines: 0,
+            },
+            None,
+            &mut wt_out,
+            &mut wt_err,
+        )
+        .expect("wait timeout");
+        assert_eq!(wt_st.exit_code, 124);
+        assert!(String::from_utf8_lossy(&wt_out).contains("STATE: timeout"));
+
+        // Clean up service
+        let mut k_out = Vec::new();
+        let mut k_err = Vec::new();
+        let _ = execute_request(
+            &td.ipc_dir,
+            &RequestFrame::Kill {
+                selector: "dev-svc".to_string(),
+            },
+            None,
+            &mut k_out,
+            &mut k_err,
+        );
     }
 
     #[test]

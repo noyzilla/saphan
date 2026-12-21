@@ -15,16 +15,21 @@ Coordinate long-running `saphan` host jobs on macOS and multi-step follow-up wor
 
 ## Steps
 
-### 1. Launch Jobs Detached with Clear Names
+### 1. Launch Jobs Detached with Clear Names (and Chain When Possible)
 
 - Start long host commands in detached mode so they survive across turns and log cleanly:
   `saphan -d --name <job-name> <cmd> [args...]`
-- Queue CPU-heavy jobs sequentially (one at a time on the same host so they do not compete for cores); run lightweight tasks (analysis, UI edits, deploys) in parallel alongside them.
+- Tag long-lived servers with `--service` so `--wait all` and `IDLE` ignore them:
+  `saphan -d --service --name dev-api <cmd> [args...]`
+- Queue CPU-heavy sequential steps directly inside the daemon using `--after` to avoid intermediate LLM wakeups:
+  `saphan -d --name step2 --after step1 <cmd> [args...]`
 
-### 2. Choose Inline Wait vs. One-Off Schedule
+### 2. Choose Blocking `--wait` vs. One-Off Schedule
 
-- **Remaining time <= 55 seconds:** Do not create a schedule. Wait inline in the current turn (up to `10s` in `run_command` plus up to `45s` in `command_status`) so no extra wakeup tokens are spent.
-- **Remaining time 1 to 5 minutes:** Avoid looping `command_status` across multiple 45s turns because every model wakeup consumes LLM tokens. Wait briefly only if nearly finished, or use a single minimum-interval schedule.
+- **Remaining time <= 55 seconds (or just checking):** Do not create a schedule. Run one blocking zero-token wait inside the current turn:
+  `saphan --wait any -t 50s --tail 40`
+  If it finishes within `50s`, you immediately receive `STATE`, `JOB`, `NAME`, `EXIT`, `ELAPSED`, `RUNNING`, `IDLE`, and `TAIL` in the same turn. If it exits `124` (timeout), use the returned `ELAPSED`, `RUNNING`, `IDLE`, and `TAIL` to estimate `T_rem`.
+- **Remaining time 1 to 5 minutes:** Avoid looping `command_status` or `--wait` across multiple turns because every model wakeup consumes LLM tokens. Use a single minimum-interval `create_one_off` schedule.
 - **Remaining time > 5 minutes:** Use `schedules:create_one_off` only (never frequent periodic `time_based` polling).
 
 ### 3. Apply the Adaptive 75% Scheduling Rule & Guardrails
@@ -36,14 +41,14 @@ Coordinate long-running `saphan` host jobs on macOS and multi-step follow-up wor
 ### 4. Consolidate Multi-Job Queues
 
 - When multiple detached jobs run concurrently, maintain only **one** active `create_one_off` schedule targeting the earliest expected completion (`min(0.75 * T_est)`).
-- On wakeup, run `saphan --jobs` once to inspect all jobs, pull logs via `saphan --logs <job-name>` for finished jobs, run follow-up analysis or launch the next queued job, and then schedule the next single check if jobs remain.
+- On wakeup, run `saphan --ps` (or `saphan --wait any -t 50s --tail 40`) once to inspect `RUNNING` and `IDLE`, pull full logs via `saphan --logs <job-name> --tail 100` for finished jobs, run follow-up analysis or launch the next queued job, and schedule the next single check only if `IDLE: false`.
 
 ### 5. Clean Up After Completion
 
-- Once the queue is empty, verify via `schedules:list` and mark completed or delete any temporary one-off schedules so none remain active.
+- Once `IDLE: true` (queue is empty, ignoring `--service` sessions), verify via `schedules:list` and mark completed or delete any temporary one-off schedules so none remain active.
 
 ## Gotchas
 
-- Never loop `command_status` with 45s waits for jobs with several minutes remaining; each wake cycle adds LLM context and token cost.
+- Never loop `command_status` or `--wait` repeatedly for jobs with several minutes remaining; each wake cycle adds LLM context and token cost.
 - Never create separate overlapping schedules for each background job in the same queue.
-- Include explicit job names and `saphan --jobs` / `saphan --logs <job-name>` instructions inside the `create_one_off` prompt so the wakeup turn has full context.
+- Include explicit job names and `saphan --ps` / `saphan --wait any -t 50s --tail 40` / `saphan --logs <job-name>` instructions inside the `create_one_off` prompt so the wakeup turn has full context.

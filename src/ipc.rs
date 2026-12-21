@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQ_MAGIC: &[u8; 4] = b"SAPH";
 const RES_MAGIC: &[u8; 4] = b"SRES";
-const PROTO_VERSION: u8 = 2;
+const PROTO_VERSION: u8 = 3;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_VEC_ITEMS: usize = 4096;
 
@@ -29,6 +29,8 @@ pub enum RequestFrame {
     },
     ExecDetach {
         name: String,
+        after: String,
+        service: bool,
         target: String,
         cwd: String,
         timeout: String,
@@ -53,6 +55,11 @@ pub enum RequestFrame {
     },
     Kill {
         selector: String,
+    },
+    Wait {
+        selector: String,
+        timeout: String,
+        tail_lines: u32,
     },
 }
 
@@ -111,6 +118,8 @@ impl RequestFrame {
             }
             Self::ExecDetach {
                 name,
+                after,
+                service,
                 target,
                 cwd,
                 timeout,
@@ -119,6 +128,8 @@ impl RequestFrame {
             } => {
                 buf.push(0x02);
                 put_str(&mut buf, name);
+                put_str(&mut buf, after);
+                buf.push(u8::from(*service));
                 put_str(&mut buf, target);
                 put_str(&mut buf, cwd);
                 put_str(&mut buf, timeout);
@@ -157,6 +168,16 @@ impl RequestFrame {
             } => {
                 buf.push(0x09);
                 put_str(&mut buf, selector);
+                buf.extend_from_slice(&tail_lines.to_le_bytes());
+            }
+            Self::Wait {
+                selector,
+                timeout,
+                tail_lines,
+            } => {
+                buf.push(0x0A);
+                put_str(&mut buf, selector);
+                put_str(&mut buf, timeout);
                 buf.extend_from_slice(&tail_lines.to_le_bytes());
             }
         }
@@ -201,6 +222,8 @@ impl RequestFrame {
             }
             0x02 => {
                 let name = read_str(&mut cur)?;
+                let after = read_str(&mut cur)?;
+                let service = read_bool(&mut cur)?;
                 let target = read_str(&mut cur)?;
                 let cwd = read_str(&mut cur)?;
                 let timeout = read_str(&mut cur)?;
@@ -208,6 +231,8 @@ impl RequestFrame {
                 let argv = read_vec_str(&mut cur)?;
                 Ok(Self::ExecDetach {
                     name,
+                    after,
+                    service,
                     target,
                     cwd,
                     timeout,
@@ -242,6 +267,16 @@ impl RequestFrame {
                 let tail_lines = read_u32(&mut cur)?;
                 Ok(Self::LogsFollow {
                     selector,
+                    tail_lines,
+                })
+            }
+            0x0A => {
+                let selector = read_str(&mut cur)?;
+                let timeout = read_str(&mut cur)?;
+                let tail_lines = read_u32(&mut cur)?;
+                Ok(Self::Wait {
+                    selector,
+                    timeout,
                     tail_lines,
                 })
             }
@@ -348,6 +383,25 @@ fn put_pairs(buf: &mut Vec<u8>, items: &[(String, String)]) {
     for (k, v) in items {
         put_str(buf, k);
         put_str(buf, v);
+    }
+}
+
+fn read_bool(cur: &mut &[u8]) -> io::Result<bool> {
+    if cur.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated bool in binary frame",
+        ));
+    }
+    let val = cur[0];
+    *cur = &cur[1..];
+    match val {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid bool byte {other} in binary frame"),
+        )),
     }
 }
 
@@ -906,6 +960,8 @@ mod tests {
             },
             RequestFrame::ExecDetach {
                 name: "dev-api".to_string(),
+                after: "build".to_string(),
+                service: true,
                 target: String::new(),
                 cwd: "/tmp".to_string(),
                 timeout: "0".to_string(),
@@ -930,6 +986,11 @@ mod tests {
             },
             RequestFrame::Kill {
                 selector: "all".to_string(),
+            },
+            RequestFrame::Wait {
+                selector: "any".to_string(),
+                timeout: "50s".to_string(),
+                tail_lines: 40,
             },
         ];
 

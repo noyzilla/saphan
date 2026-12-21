@@ -12,13 +12,13 @@ Routes allowlisted commands out of socket- and `$HOME`-restricted macOS sandboxe
 - Running host build, test, lint, or repo script commands (`go`, `cargo`, `npm`, `pnpm`, `bun`, `python`, `uv`, `pytest`, `make`, `bash scripts/...`, `sh scripts/...`) inside a macOS sandbox where sandbox `$HOME` hides host caches (`~/go/pkg/mod`, `~/Library/Caches/go-build`, `~/.cargo`, `~/.jarn`).
 - Running commands that need network, Unix sockets, SSH, Docker, Git remotes, or CLIs (`git push`, `git pull`, `git fetch`, `gh`, `curl`, `ssh`, `docker`, `oops`).
 - Executing commands on configured remote servers (`saphan @<remote> <cmd> [args...]`).
-- Starting or inspecting detached background processes or long-running jobs across turns (`saphan -d --name <label> ...`, `saphan -t 0 ...`, `saphan --jobs`, `saphan --logs <label> -n 50`, `saphan --kill <label>`).
+- Starting, waiting on, chaining, or inspecting detached background jobs or long-running services across turns (`saphan -d --name <label> ...`, `saphan -d --after <dep> ...`, `saphan -d --service ...`, `saphan --wait any -t 50s`, `saphan --ps`, `saphan --logs <label> --tail 50`, `saphan --kill <label>`).
 
 ## Steps
 
 - In every `client:run_command` call:
   - Always set `RequiresNetworkAccess: false` (setting `true` can trigger `POLICY_DECISION_DENY`; never assume `run_command` is blocked without running via `saphan` with `RequiresNetworkAccess: false`).
-  - Always set `Cwd` explicitly to the connected project directory inside `saphan` `allowed_dirs` (or pass `-C <dir>` / `--cwd=<dir>` / `--pwd=<dir>` before `<cmd>`). Omitting `Cwd` defaults to sandbox `$HOME`, which is outside `allowed_dirs`.
+  - Always set `Cwd` explicitly to the connected project directory inside `saphan` `allowed_dirs` (or pass `-C <dir>` / `--dir=<dir>` before `<cmd>`). Omitting `Cwd` defaults to sandbox `$HOME`, which is outside `allowed_dirs`.
   - Prepend `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"`.
 - Check bridge health or allowed host rules when unsure:
 
@@ -43,12 +43,15 @@ Routes allowlisted commands out of socket- and `$HOME`-restricted macOS sandboxe
   saphan @prod-01 ls -l
   ```
 
-- Use detached session flags before `<cmd>` for dev servers, builds, or long-running tests that exceed `client:run_command`'s 10s foreground limit or must survive across turns:
+- Use detached session flags before `<cmd>` for dev servers (`--service`), builds, chained pipelines (`--after`), or long-running tests that exceed `client:run_command`'s foreground limit or must survive across turns:
 
   ```sh
-  saphan -d --name dev-api cargo run
-  saphan --jobs
-  saphan --logs dev-api -n 50
+  saphan -d --name build cargo build --release
+  saphan -d --name test --after build cargo test
+  saphan -d --service --name dev-api cargo run
+  saphan --wait any -t 50s --tail 40
+  saphan --ps
+  saphan --logs dev-api --tail 50
   saphan --kill dev-api
   ```
 
@@ -58,8 +61,8 @@ Routes allowlisted commands out of socket- and `$HOME`-restricted macOS sandboxe
 
 - **No relative executable paths**: `saphan ./scripts/run.sh` fails with exit code `126` (`relative executable path is not permitted`). Always invoke repo scripts through an interpreter (`saphan bash scripts/run.sh ...` or `saphan sh scripts/run.sh ...`).
 - **No implicit shell operators inside `saphan` args**: Because `saphan` execs `<cmd>` directly, run sequential commands on separate lines (`saphan go test ...` followed by `saphan go vet ...`) rather than passing `&&` or `;` inside a single `saphan` call.
-- **Flag ordering**: Place `saphan` modifiers (`-d`, `--name <label>`, `-t`/`--timeout <dur>`, `-C`/`--cwd`/`--pwd <dir>`, `-e KEY=VAL`) strictly before `@<remote>` or `<cmd>`. Every flag after `<cmd>` (such as `saphan oops up -d` or `saphan go test -v`) passes verbatim to `<cmd>`.
+- **Flag ordering**: Place `saphan` modifiers (`-d`, `--name <label>`, `--after <id|name>`, `--service`, `-t`/`--timeout <dur>`, `-C`/`--dir <dir>`, `-e KEY=VAL`) strictly before `@<remote>` or `<cmd>`. Every flag after `<cmd>` (such as `saphan oops up -d` or `saphan go test -v`) passes verbatim to `<cmd>`.
 - **Unlimited timeout (`--timeout=0`)**: Passing `-t 0` / `--timeout=0` is governed by `timeout.max` (foreground) and `timeout.detached_max` (detached) in `~/.saphan/config.toml`; if denied, the policy requires setting `max = "0"` or `detached_max = "0"`.
-- **Non-interactive monitoring**: Use one-shot `saphan --jobs` and `saphan --logs <label> -n 50` inside agent turns; reserve `-f` / `--follow`, `--attach`, and `--watch` for interactive human terminals.
+- **Non-interactive monitoring**: Use `saphan --wait <id|name|any|all> -t 50s --tail 40`, one-shot `saphan --ps`, and `saphan --logs <label> --tail 50` inside agent turns; reserve `-f` / `--follow`, `--attach`, and `--watch` for interactive human terminals.
 - **Local default**: Omitting `@<remote>` always runs on the local Mac (`[hosts.local]`), never on a remote server.
 - **Troubleshooting**: If `saphan --status` reports `stopped` or `command not found`, ask the user to install and enable `saphan` on their Mac (`cargo build --release && sudo install -m 755 target/release/saphan /usr/local/bin/saphan && saphan --enable`). If a command exits with code `126`, inspect `saphan --rules` and check for relative path executables before asking the user to update `~/.saphan/config.toml`.

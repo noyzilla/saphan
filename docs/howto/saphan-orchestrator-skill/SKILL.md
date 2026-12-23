@@ -41,7 +41,7 @@ Coordinate long-running `saphan` host jobs on macOS and multi-step follow-up wor
 ### 4. Consolidate Multi-Job Queues
 
 - When multiple detached jobs run concurrently, maintain only **one** active `create_one_off` schedule targeting the earliest expected completion (`min(0.75 * T_est)`).
-- On wakeup, run `saphan --ps` (or `saphan --wait any -t 50s --tail 40`) once to inspect `RUNNING` and `IDLE`, pull full logs via `saphan --logs <job-name> --tail 100` for finished jobs, run follow-up analysis or launch the next queued job, and schedule the next single check only if `IDLE: false`.
+- On wakeup, run `saphan --ps` (or `saphan --wait any -t 50s --tail 40`) once to inspect `RUNNING` and `IDLE`, inspect recent output via `saphan --logs <job-name> --tail 100` (or `saphan --logs <job-name> --tail 0` / piped through `grep` to read earlier stages from the full `512 KiB` ring buffer) for finished jobs, run follow-up analysis or launch the next queued job, and schedule the next single check only if `IDLE: false`.
 
 ### 5. Clean Up After Completion
 
@@ -51,4 +51,5 @@ Coordinate long-running `saphan` host jobs on macOS and multi-step follow-up wor
 
 - Never loop `command_status` or `--wait` repeatedly for jobs with several minutes remaining; each wake cycle adds LLM context and token cost.
 - Never create separate overlapping schedules for each background job in the same queue.
+- `saphan --logs <job-name>` defaults to `--tail 100`; do not assume earlier stage lines were evicted unless total job output exceeded the `512 KiB` ring buffer — pass `--tail 0` (optionally piped to `grep`) to inspect earlier output.
 - Include explicit job names and `saphan --ps` / `saphan --wait any -t 50s --tail 40` / `saphan --logs <job-name>` instructions inside the `create_one_off` prompt so the wakeup turn has full context.

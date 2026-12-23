@@ -1072,7 +1072,7 @@ EXECUTION MODIFIERS (must appear before @<remote> or <cmd>):
 
 SESSION & MONITOR FLAGS:
       --ps [-f|--follow]             List active/queued/retained jobs + RUNNING/IDLE summary
-      --logs [-f] [--tail N] <id>    Show detached logs (default --tail 100, -f follows live)
+      --logs [-f] [--tail N] <id>    Show detached logs (default --tail 100, 0 = full 512 KiB buffer)
       --wait [-t <dur>] [--tail N] <id|name|any|all>
                                      Block in daemon until done or timeout (prints STATE/EXIT/IDLE/TAIL)
       --attach <id|name>             Attach to backlog + live stream (Ctrl+C detaches safely)
@@ -1101,6 +1101,7 @@ EXIT CODES:
 GOTCHAS:
   - Place saphan flags BEFORE @<remote> or <cmd>; trailing flags pass verbatim to <cmd>.
   - Detached sessions survive turn exit; Ctrl+C on --ps -f, --logs -f, --attach, or --wait never kills them.
+  - --logs defaults to --tail 100; pass --tail 0 to read or grep the full 512 KiB ring buffer.
   - Omit @<remote> to run locally on the workstation Mac.
 
 EXAMPLES:
@@ -1114,6 +1115,7 @@ EXAMPLES:
   saphan -d --service --name dev-api cargo run
   saphan --ps -f
   saphan --wait any -t 50s --tail 40
+  saphan --logs build --tail 0
   saphan --logs dev-api --tail 50 -f
   saphan --watch"#,
         env!("CARGO_PKG_VERSION")
@@ -1305,6 +1307,14 @@ mod tests {
         assert!(parse_cli_args(&vec_s(&["--logs", "api", "-n", "25"])).is_err());
 
         assert_eq!(
+            parse_cli_args(&vec_s(&["--logs", "api", "--tail", "0"])).unwrap(),
+            CliAction::Logs {
+                selector: "api".to_string(),
+                tail_lines: 0,
+                follow: false,
+            }
+        );
+        assert_eq!(
             parse_cli_args(&vec_s(&["--logs", "api", "--tail", "25"])).unwrap(),
             CliAction::Logs {
                 selector: "api".to_string(),
@@ -1329,6 +1339,12 @@ mod tests {
             }
         );
         assert!(parse_cli_args(&vec_s(&["--logs", "-f"])).is_err());
+
+        let mut help_buf = Vec::new();
+        print_help(&mut help_buf);
+        let help_text = String::from_utf8(help_buf).unwrap();
+        assert!(help_text.contains("0 = full 512 KiB buffer"));
+        assert!(help_text.contains("saphan --logs build --tail 0"));
 
         assert_eq!(
             parse_cli_args(&vec_s(&["--wait", "any", "-t", "50s", "--tail", "30"])).unwrap(),

@@ -4,6 +4,11 @@ All notable changes to `saphan` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Changed
+- **Clarify Full Ring-Buffer Log Retrieval (`cli`, `docs`)**: Documented `--tail 0` (`512 KiB` ring buffer) across `saphan --help`, `docs/specs/cli.md`, `README.md`, and both embedded Gemini App skills (`docs/howto/gemini-skill/SKILL.md`, `docs/howto/saphan-orchestrator-skill/SKILL.md`), and replaced remaining legacy `--jobs` / `-n` examples in `README.md` (`src/cli.rs`, `docs/specs/cli.md`, `README.md`).
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

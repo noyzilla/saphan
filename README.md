@@ -53,8 +53,9 @@ saphan @prod-01 ls -l
 
 # tmux-style detached background sessions & live operator monitors
 saphan -d --name api cargo run
-saphan --jobs -f
-saphan --logs api -n 50 -f
+saphan --ps -f
+saphan --logs api --tail 50 -f
+saphan --logs api --tail 0
 saphan --attach api
 saphan --kill api
 saphan --watch

@@ -55,7 +55,7 @@ synapses: ["ARCHITECTURE.md", "CONTEXT.md", "docs/specs/policy.md", "docs/specs/
   - `-C, --dir <dir>` (or `--dir=<dir>`): Override working directory instead of `current_dir()` (validated against policy `allowed_dirs`).
   - `--after <id|name>` (or `--after=<id|name>`): Queue behind an existing job; daemon starts this job only if the dependency exits `0`, otherwise marks it `cancelled`.
   - `--service`: Tag session as long-running service (excluded from `--wait all` and `IDLE` calculation).
-- `saphan --logs [-f|--follow] [--tail <lines>] <id|name>` (flags accepted before or after `<id|name>`) — Print buffered output from a running or recently finished detached session (default `100` lines), optionally following live output like `tail -f` (`Ctrl+C` detaches without killing the session).
+- `saphan --logs [-f|--follow] [--tail <lines>] <id|name>` (flags accepted before or after `<id|name>`) — Print buffered output from a running or recently finished detached session (default `100` lines; `0` prints the full `512 KiB` ring buffer), optionally following live output like `tail -f` (`Ctrl+C` detaches without killing the session).
 - `saphan --wait [-t <dur>] [--tail <lines>] <id|name|any|all>` (flags accepted before or after selector) — Block until target job(s) finish or timeout expires (prints `STATE`, `JOB`, `NAME`, `EXIT`, `ELAPSED`, `RUNNING`, `IDLE`, and `TAIL`; `Ctrl+C` detaches without killing any job).
   - Exit codes: single target returns child exit code when completed; `any`/`all` returns `0` when matched target(s) finish; timeout returns `124`.
 - `saphan --attach <id|name>` — Stream full `512 KiB` buffered backlog + live output of a running detached session (`Ctrl+C` detaches without killing the session).

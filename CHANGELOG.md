@@ -4,6 +4,17 @@ All notable changes to `saphan` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+### Added
+- **Slot-Managed Work-Stealing Queue System (`cli`, `daemon`, `ipc`, `policy`)**: Added `saphan queue <ls|create|pause|resume|destroy|run>` subcommands (`Opcodes 0x0B..0x0F`, built-in `default` queue plus `[queues.<name>]` in `~/.saphan/config.toml` and runtime `queue create <name> --slots <n>` resizing), two-pass exact-slot + `(requested_slot, queue_pos)` work-stealing scheduler (`--slot`, `--insert <1..=N+1|before:sel|after:sel>`), non-blocking `--after` skip, and `--on-dep-fail <cancel|hold>` with transitive `held(after=...)` propagation and automatic `--name` rebinding (`src/cli.rs`, `src/daemon.rs`, `src/ipc.rs`, `src/policy.rs`, `docs/specs/cli.md`, `docs/specs/daemon.md`, `docs/specs/policy.md`).
+
+### Changed
+- **Active-Only Dynamic `--ps` Table & Protocol v4 (`cli`, `daemon`, `ipc`, `docs`)**: Updated `saphan --ps [-a|--all] [-w|--wide] [-f|--follow]` to show active (`running`/`queued`/`held`/`service`) jobs by default with a `DONE` summary (`-a` includes finished history), dynamic column alignment, single-line TTY `TIOCGWINSZ` command truncation (`-w` for full command), TTY state color hierarchy (`NO_COLOR`-aware), and `-` for unspawned `PID`/`ELAPSED`; bumped IPC `PROTO_VERSION` from `3` to `4` and updated embedded Gemini App skills (`src/cli.rs`, `src/daemon.rs`, `src/ipc.rs`, `docs/howto/gemini-skill/SKILL.md`, `docs/howto/saphan-orchestrator-skill/SKILL.md`).
+
+### Fixed
+- **Process-Group Guard, Latest-Name Lookup & Synchronous Kill Drain (`daemon`)**: Guarded `pgid > 0` in `terminate_all_jobs` so unspawned queued sessions (`pgid == 0`) never trigger `kill(0, SIGTERM)`, updated session resolution (`find_detached`) to search newest-first with exact `--name` priority over `job_id` prefixes, drained targeted sessions synchronously on `--kill` and `queue destroy` for race-free `--name` reuse, and excluded `held` and paused pending jobs from `IDLE` / `--wait all` so waits never deadlock (`src/daemon.rs`).
+
 ## [0.3.1] - 2026-12-23
 
 ### Changed

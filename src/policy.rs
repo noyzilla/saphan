@@ -188,12 +188,32 @@ pub struct EvalDecision {
     pub matched_rule: String,
 }
 
+fn default_queue_slots() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QueueConfig {
+    #[serde(default = "default_queue_slots")]
+    pub slots: u32,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            slots: default_queue_slots(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PolicyConfig {
     #[serde(default)]
     pub allowed_dirs: Vec<String>,
     #[serde(default)]
     pub timeout: TimeoutConfig,
+    #[serde(default)]
+    pub queues: BTreeMap<String, QueueConfig>,
     #[serde(default)]
     pub policies: BTreeMap<String, RuleSet>,
     #[serde(default)]
@@ -211,9 +231,17 @@ impl PolicyConfig {
         Self {
             allowed_dirs,
             timeout: TimeoutConfig::default(),
+            queues: BTreeMap::new(),
             policies: BTreeMap::new(),
             hosts,
         }
+    }
+
+    pub fn queue_slots(&self, name: &str) -> u32 {
+        self.queues
+            .get(name.trim())
+            .map(|q| q.slots.max(1))
+            .unwrap_or(1)
     }
 
     pub fn default_toml() -> &'static str {
@@ -225,6 +253,10 @@ allowed_dirs = ["~/Workspaces", "~/oopsbox"]
 default = "60s"
 max = "15m"
 detached_max = "2h"
+
+# Named queues with numeric work-stealing slots (0..slots-1; default slots = 1)
+# [queues.cpu]
+# slots = 2
 
 # Reusable rule groups (extendable via `extends = ["group_1", "group_2"]`)
 [policies.default]
@@ -399,9 +431,31 @@ allow = [
             }
         }
 
+        let mut queues = BTreeMap::new();
+        for (k, qcfg) in raw.queues {
+            let norm = k.trim().to_string();
+            if norm.is_empty()
+                || norm.starts_with('-')
+                || !norm
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Err(PolicyError::ParseError(format!(
+                    "invalid queue name {k:?} under [queues] (use [a-zA-Z0-9._-])"
+                )));
+            }
+            if qcfg.slots == 0 {
+                return Err(PolicyError::ParseError(format!(
+                    "queue {norm:?} must have slots >= 1"
+                )));
+            }
+            queues.insert(norm, qcfg);
+        }
+
         let out = Self {
             allowed_dirs,
             timeout: raw.timeout,
+            queues,
             policies,
             hosts,
         };

@@ -44,6 +44,8 @@ pub enum CliAction {
     Daemon,
     Jobs {
         follow: bool,
+        all: bool,
+        wide: bool,
     },
     Watch,
     InitConfig {
@@ -68,10 +70,28 @@ pub enum CliAction {
     Kill {
         selector: String,
     },
+    QueueList,
+    QueueCreate {
+        name: String,
+        slots: u32,
+    },
+    QueueDestroy {
+        name: String,
+    },
+    QueuePause {
+        name: String,
+    },
+    QueueResume {
+        name: String,
+    },
     Exec {
         detach: bool,
         name: String,
         after: String,
+        on_dep_fail: String,
+        queue: String,
+        slot: u32,
+        insert: String,
         service: bool,
         target: String,
         cwd: Option<String>,
@@ -85,10 +105,17 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     if args.is_empty() {
         return Ok(CliAction::Status);
     }
+    if args[0] == "queue" {
+        return parse_queue_subcommand(&args[1..]);
+    }
 
     let mut detach = false;
     let mut name = String::new();
     let mut after = String::new();
+    let on_dep_fail = String::new();
+    let queue = String::new();
+    let slot: Option<u32> = None;
+    let insert = String::new();
     let mut service = false;
     let mut cwd: Option<String> = None;
     let mut timeout: Option<String> = None;
@@ -110,7 +137,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             "-V" | "--version" => return Ok(CliAction::Version),
             "--skill" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 if args.len() > i + 2 {
                     return Err(
@@ -122,59 +160,158 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--status" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 return Ok(CliAction::Status);
             }
             "--enable" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 return Ok(CliAction::Enable);
             }
             "--disable" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 return Ok(CliAction::Disable);
             }
             "--daemon" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 return Ok(CliAction::Daemon);
             }
             "--ps" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let mut follow = false;
+                let mut all = false;
+                let mut wide = false;
                 for extra in &args[i + 1..] {
                     match extra.as_str() {
                         "-f" | "--follow" => follow = true,
+                        "-a" | "--all" => all = true,
+                        "-w" | "--wide" => wide = true,
+                        other
+                            if other.starts_with('-')
+                                && !other.starts_with("--")
+                                && other.len() > 1 =>
+                        {
+                            for ch in other[1..].chars() {
+                                match ch {
+                                    'f' => follow = true,
+                                    'a' => all = true,
+                                    'w' => wide = true,
+                                    _ => {
+                                        return Err(format!(
+                                            "unexpected option {other:?} after --ps (usage: saphan --ps [-a|--all] [-w|--wide] [-f|--follow])"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                         other => {
                             return Err(format!(
-                                "unexpected option {other:?} after --ps (usage: saphan --ps [-f|--follow])"
+                                "unexpected option {other:?} after --ps (usage: saphan --ps [-a|--all] [-w|--wide] [-f|--follow])"
                             ));
                         }
                     }
                 }
-                return Ok(CliAction::Jobs { follow });
+                return Ok(CliAction::Jobs { follow, all, wide });
             }
             "--jobs" => {
                 return Err(
-                    "flag '--jobs' was removed; use 'saphan --ps [-f|--follow]'".to_string()
+                    "flag '--jobs' was removed; use 'saphan --ps [-a] [-w] [-f]'".to_string(),
                 );
             }
             "--watch" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 return Ok(CliAction::Watch);
             }
             "--init-config" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let mut force = false;
                 for extra in &args[i + 1..] {
@@ -190,7 +327,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--rules" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let target = args.get(i + 1).cloned().unwrap_or_default();
                 if args.len() > i + 2 {
@@ -198,9 +346,25 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 return Ok(CliAction::Rules { target });
             }
+            "--queue-create" | "--queue-destroy" | "--queue-pause" | "--queue-resume" => {
+                return Err(format!(
+                    "flag '{tok}' was replaced; use 'saphan queue <ls|create|pause|resume|destroy|run>'"
+                ));
+            }
             "--kill" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let sel = args
                     .get(i + 1)
@@ -212,7 +376,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--attach" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let sel = args
                     .get(i + 1)
@@ -224,7 +399,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--logs" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let mut selector: Option<String> = None;
                 let mut tail_lines: u32 = 100;
@@ -282,7 +468,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--wait" => {
                 ensure_no_exec_modifiers(
-                    detach, &name, &after, service, &cwd, &timeout, &env_pairs, tok,
+                    detach,
+                    &name,
+                    &after,
+                    &on_dep_fail,
+                    &queue,
+                    slot,
+                    &insert,
+                    service,
+                    &cwd,
+                    &timeout,
+                    &env_pairs,
+                    tok,
                 )?;
                 let mut selector: Option<String> = None;
                 let mut wait_timeout = String::new();
@@ -356,6 +553,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 after = val.clone();
                 i += 2;
             }
+            "-q" | "--queue" | "--slot" | "--insert" | "--on-dep-fail" => {
+                return Err(format!(
+                    "flag '{tok}' was moved under 'saphan queue run' (no -d needed)"
+                ));
+            }
             "--name" => {
                 let val = args
                     .get(i + 1)
@@ -397,7 +599,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
             other => {
                 if let Some(val) = other.strip_prefix("--skill=") {
                     ensure_no_exec_modifiers(
-                        detach, &name, &after, service, &cwd, &timeout, &env_pairs, "--skill",
+                        detach,
+                        &name,
+                        &after,
+                        &on_dep_fail,
+                        &queue,
+                        slot,
+                        &insert,
+                        service,
+                        &cwd,
+                        &timeout,
+                        &env_pairs,
+                        "--skill",
                     )?;
                     if args.len() > i + 1 {
                         return Err(
@@ -408,7 +621,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 if let Some(val) = other.strip_prefix("--rules=") {
                     ensure_no_exec_modifiers(
-                        detach, &name, &after, service, &cwd, &timeout, &env_pairs, "--rules",
+                        detach,
+                        &name,
+                        &after,
+                        &on_dep_fail,
+                        &queue,
+                        slot,
+                        &insert,
+                        service,
+                        &cwd,
+                        &timeout,
+                        &env_pairs,
+                        "--rules",
                     )?;
                     return Ok(CliAction::Rules {
                         target: val.to_string(),
@@ -416,7 +640,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 if let Some(val) = other.strip_prefix("--kill=") {
                     ensure_no_exec_modifiers(
-                        detach, &name, &after, service, &cwd, &timeout, &env_pairs, "--kill",
+                        detach,
+                        &name,
+                        &after,
+                        &on_dep_fail,
+                        &queue,
+                        slot,
+                        &insert,
+                        service,
+                        &cwd,
+                        &timeout,
+                        &env_pairs,
+                        "--kill",
                     )?;
                     if val.trim().is_empty() {
                         return Err("usage: saphan --kill <job-id|name|all>".to_string());
@@ -427,7 +662,18 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 if let Some(val) = other.strip_prefix("--attach=") {
                     ensure_no_exec_modifiers(
-                        detach, &name, &after, service, &cwd, &timeout, &env_pairs, "--attach",
+                        detach,
+                        &name,
+                        &after,
+                        &on_dep_fail,
+                        &queue,
+                        slot,
+                        &insert,
+                        service,
+                        &cwd,
+                        &timeout,
+                        &env_pairs,
+                        "--attach",
                     )?;
                     if val.trim().is_empty() {
                         return Err("usage: saphan --attach <job-id|name>".to_string());
@@ -480,6 +726,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
                     i += 1;
                     continue;
                 }
+                if other.starts_with("-q=")
+                    || other.starts_with("--queue=")
+                    || other.starts_with("--slot=")
+                    || other.starts_with("--insert=")
+                    || other.starts_with("--on-dep-fail=")
+                {
+                    return Err(format!(
+                        "flag {other:?} was moved under 'saphan queue run' (no -d needed)"
+                    ));
+                }
                 return Err(format!(
                     "unknown saphan flag {other:?} (use '--' before command if it starts with '-')"
                 ));
@@ -492,6 +748,27 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
     }
     if !after.is_empty() && !detach {
         return Err("flag '--after' requires '-d' / '--detach'".to_string());
+    }
+    if !on_dep_fail.is_empty() && !detach {
+        return Err("flag '--on-dep-fail' requires '-d' / '--detach'".to_string());
+    }
+    if !on_dep_fail.is_empty() && after.is_empty() {
+        return Err("flag '--on-dep-fail' requires '--after <id|name>'".to_string());
+    }
+    if !queue.is_empty() && !detach {
+        return Err("flag '-q/--queue' requires '-d' / '--detach'".to_string());
+    }
+    if slot.is_some() && !detach {
+        return Err("flag '--slot' requires '-d' / '--detach'".to_string());
+    }
+    if slot.is_some() && queue.is_empty() {
+        return Err("flag '--slot' requires '-q/--queue <name>'".to_string());
+    }
+    if !insert.is_empty() && !detach {
+        return Err("flag '--insert' requires '-d' / '--detach'".to_string());
+    }
+    if !insert.is_empty() && queue.is_empty() {
+        return Err("flag '--insert' requires '-q/--queue <name>'".to_string());
     }
     if service && !detach {
         return Err("flag '--service' requires '-d' / '--detach'".to_string());
@@ -517,6 +794,10 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
         detach,
         name,
         after,
+        on_dep_fail,
+        queue,
+        slot: 0,
+        insert,
         service,
         target,
         cwd,
@@ -531,6 +812,10 @@ fn ensure_no_exec_modifiers(
     detach: bool,
     name: &str,
     after: &str,
+    on_dep_fail: &str,
+    queue: &str,
+    slot: Option<u32>,
+    insert: &str,
     service: bool,
     cwd: &Option<String>,
     timeout: &Option<String>,
@@ -540,16 +825,360 @@ fn ensure_no_exec_modifiers(
     if detach
         || !name.is_empty()
         || !after.is_empty()
+        || !on_dep_fail.is_empty()
+        || !queue.is_empty()
+        || slot.is_some()
+        || !insert.is_empty()
         || service
         || cwd.is_some()
         || timeout.is_some()
         || !env.is_empty()
     {
         return Err(format!(
-            "cannot combine execution modifiers (-d/--name/--after/--service/-C/-t/-e) with management flag {flag:?}"
+            "cannot combine execution modifiers (-d/--name/--after/--on-dep-fail/-q/--slot/--insert/--service/-C/-t/-e) with management flag {flag:?}"
         ));
     }
     Ok(())
+}
+
+fn parse_queue_subcommand(args: &[String]) -> Result<CliAction, String> {
+    let Some(sub) = args.first() else {
+        return Err("usage: saphan queue <ls|create|pause|resume|destroy|run>".to_string());
+    };
+    let rest = &args[1..];
+
+    match sub.as_str() {
+        "-h" | "--help" => Ok(CliAction::Help),
+        "ls" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help);
+            }
+            if !rest.is_empty() {
+                return Err("usage: saphan queue ls".to_string());
+            }
+            Ok(CliAction::QueueList)
+        }
+        "create" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help);
+            }
+            let qname = rest
+                .first()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| "usage: saphan queue create <name> [--slots <n>]".to_string())?
+                .clone();
+            let mut slots: u32 = 1;
+            let mut j = 1;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--slots" => {
+                        let raw = rest.get(j + 1).ok_or_else(|| {
+                            "flag '--slots' requires a positive integer".to_string()
+                        })?;
+                        slots = raw.parse::<u32>().map_err(|_| {
+                            format!("invalid '--slots' value {raw:?} (expected integer >= 1)")
+                        })?;
+                        if slots == 0 {
+                            return Err("flag '--slots' must be >= 1".to_string());
+                        }
+                        j += 2;
+                    }
+                    other => {
+                        if let Some(raw) = other.strip_prefix("--slots=") {
+                            slots = raw.parse::<u32>().map_err(|_| {
+                                format!("invalid '--slots=' value {raw:?} (expected integer >= 1)")
+                            })?;
+                            if slots == 0 {
+                                return Err("flag '--slots=' must be >= 1".to_string());
+                            }
+                            j += 1;
+                        } else {
+                            return Err(format!(
+                                "unexpected argument {other:?} (usage: saphan queue create <name> [--slots <n>])"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(CliAction::QueueCreate { name: qname, slots })
+        }
+        "destroy" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help);
+            }
+            let qname = rest
+                .first()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| "usage: saphan queue destroy <name>".to_string())?
+                .clone();
+            if rest.len() > 1 {
+                return Err("usage: saphan queue destroy <name>".to_string());
+            }
+            Ok(CliAction::QueueDestroy { name: qname })
+        }
+        "pause" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help);
+            }
+            let qname = rest
+                .first()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| "usage: saphan queue pause <name>".to_string())?
+                .clone();
+            if rest.len() > 1 {
+                return Err("usage: saphan queue pause <name>".to_string());
+            }
+            Ok(CliAction::QueuePause { name: qname })
+        }
+        "resume" => {
+            if rest.iter().any(|a| a == "-h" || a == "--help") {
+                return Ok(CliAction::Help);
+            }
+            let qname = rest
+                .first()
+                .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                .ok_or_else(|| "usage: saphan queue resume <name>".to_string())?
+                .clone();
+            if rest.len() > 1 {
+                return Err("usage: saphan queue resume <name>".to_string());
+            }
+            Ok(CliAction::QueueResume { name: qname })
+        }
+        "run" => {
+            let mut queue = "default".to_string();
+            let mut slot: u32 = 0;
+            let mut insert = String::new();
+            let mut name = String::new();
+            let mut after = String::new();
+            let mut on_dep_fail = String::new();
+            let mut service = false;
+            let mut cwd: Option<String> = None;
+            let mut timeout: Option<String> = None;
+            let mut env_pairs: Vec<(String, String)> = Vec::new();
+            let mut i = 0;
+
+            while i < rest.len() {
+                let tok = &rest[i];
+                if tok == "--" {
+                    i += 1;
+                    break;
+                }
+                if !tok.starts_with('-') || tok == "-" {
+                    break;
+                }
+                match tok.as_str() {
+                    "-h" | "--help" => return Ok(CliAction::Help),
+                    "-q" | "--queue" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                            .ok_or_else(|| "flag '-q/--queue' requires a queue name".to_string())?;
+                        queue = val.clone();
+                        i += 2;
+                    }
+                    "--service" => {
+                        service = true;
+                        i += 1;
+                    }
+                    "--name" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| "flag '--name' requires a session label".to_string())?;
+                        name = val.clone();
+                        i += 2;
+                    }
+                    "--after" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                "flag '--after' requires a job id or name".to_string()
+                            })?;
+                        after = val.clone();
+                        i += 2;
+                    }
+                    "--on-dep-fail" => {
+                        let val = rest.get(i + 1).ok_or_else(|| {
+                            "flag '--on-dep-fail' requires 'cancel' or 'hold'".to_string()
+                        })?;
+                        on_dep_fail = parse_on_dep_fail(val)?;
+                        i += 2;
+                    }
+                    "--slot" => {
+                        let raw = rest.get(i + 1).ok_or_else(|| {
+                            "flag '--slot' requires a non-negative integer".to_string()
+                        })?;
+                        slot = raw.parse::<u32>().map_err(|_| {
+                            format!(
+                                "invalid '--slot' value {raw:?} (expected non-negative integer)"
+                            )
+                        })?;
+                        i += 2;
+                    }
+                    "--insert" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                "flag '--insert' requires a position (1-based index, before:<sel>, or after:<sel>)".to_string()
+                            })?;
+                        insert = val.clone();
+                        i += 2;
+                    }
+                    "-C" | "--dir" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| format!("flag '{tok}' requires a directory path"))?;
+                        cwd = Some(val.clone());
+                        i += 2;
+                    }
+                    "-t" | "--timeout" => {
+                        let val = rest
+                            .get(i + 1)
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| {
+                                format!("flag '{tok}' requires a duration (e.g. 30s, 10m, 0)")
+                            })?;
+                        timeout = Some(val.clone());
+                        i += 2;
+                    }
+                    "-e" | "--env" => {
+                        let raw = rest
+                            .get(i + 1)
+                            .ok_or_else(|| "flag '-e/--env' requires KEY=VALUE".to_string())?;
+                        env_pairs.push(parse_env_pair(raw)?);
+                        i += 2;
+                    }
+                    "-d" | "--detach" => {
+                        return Err(
+                            "flag '-d/--detach' is not needed with 'saphan queue run' (all queued jobs run detached automatically)".to_string(),
+                        );
+                    }
+                    other => {
+                        if let Some(val) = other
+                            .strip_prefix("--queue=")
+                            .or_else(|| other.strip_prefix("-q="))
+                        {
+                            if val.trim().is_empty() || val.starts_with('-') {
+                                return Err(
+                                    "flag '-q/--queue=' requires a valid queue name".to_string()
+                                );
+                            }
+                            queue = val.to_string();
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--slot=") {
+                            slot = val.parse::<u32>().map_err(|_| {
+                                format!(
+                                    "invalid '--slot=' value {val:?} (expected non-negative integer)"
+                                )
+                            })?;
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--insert=") {
+                            if val.trim().is_empty() {
+                                return Err(
+                                    "flag '--insert=' requires a position (1-based index, before:<sel>, or after:<sel>)".to_string(),
+                                );
+                            }
+                            insert = val.to_string();
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--name=") {
+                            if val.trim().is_empty() {
+                                return Err("flag '--name=' requires a session label".to_string());
+                            }
+                            name = val.to_string();
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--after=") {
+                            if val.trim().is_empty() {
+                                return Err("flag '--after=' requires a job id or name".to_string());
+                            }
+                            after = val.to_string();
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--on-dep-fail=") {
+                            on_dep_fail = parse_on_dep_fail(val)?;
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--dir=") {
+                            if val.trim().is_empty() {
+                                return Err("flag '--dir=' requires a directory path".to_string());
+                            }
+                            cwd = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--timeout=") {
+                            if val.trim().is_empty() {
+                                return Err(
+                                    "flag '--timeout=' requires a duration (e.g. 30s, 10m, 0)"
+                                        .to_string(),
+                                );
+                            }
+                            timeout = Some(val.to_string());
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(val) = other.strip_prefix("--env=") {
+                            env_pairs.push(parse_env_pair(val)?);
+                            i += 1;
+                            continue;
+                        }
+                        return Err(format!(
+                            "unknown 'saphan queue run' flag {other:?} (use '--' before command if it starts with '-')"
+                        ));
+                    }
+                }
+            }
+
+            if !on_dep_fail.is_empty() && after.is_empty() {
+                return Err("flag '--on-dep-fail' requires '--after <id|name>'".to_string());
+            }
+            if i >= rest.len() {
+                return Err(
+                    "missing command (usage: saphan queue run [opts] [--] <cmd...>)".to_string(),
+                );
+            }
+
+            let mut target = String::new();
+            if rest[i].starts_with('@') {
+                target = rest[i].clone();
+                i += 1;
+                if i >= rest.len() {
+                    return Err(format!("missing command after remote target {target:?}"));
+                }
+            }
+            let argv = rest[i..].to_vec();
+            Ok(CliAction::Exec {
+                detach: true,
+                name,
+                after,
+                on_dep_fail,
+                queue,
+                slot,
+                insert,
+                service,
+                target,
+                cwd,
+                timeout,
+                env: env_pairs,
+                argv,
+            })
+        }
+        other => Err(format!(
+            "unknown queue subcommand {other:?} (expected: ls, create, pause, resume, destroy, run)"
+        )),
+    }
 }
 
 fn parse_skill_selector(selected: Option<&str>) -> Result<CliAction, String> {
@@ -566,6 +1195,16 @@ fn parse_skill_selector(selected: Option<&str>) -> Result<CliAction, String> {
         }),
         Some(other) => Err(format!(
             "unknown skill {other:?} (available: saphan, saphan-orchestrator)"
+        )),
+    }
+}
+
+fn parse_on_dep_fail(raw: &str) -> Result<String, String> {
+    match raw.trim() {
+        "cancel" => Ok("cancel".to_string()),
+        "hold" => Ok("hold".to_string()),
+        other => Err(format!(
+            "invalid '--on-dep-fail' value {other:?} (expected 'cancel' or 'hold')"
         )),
     }
 }
@@ -638,11 +1277,13 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
             }
         },
         CliAction::Rules { target } => run_rules_cmd(&ipc_dir, &target),
-        CliAction::Jobs { follow } => {
+        CliAction::Jobs { follow, all, wide } => {
             if follow {
-                run_jobs_follow_cmd(&ipc_dir)
+                run_jobs_follow_cmd(&ipc_dir, all, wide)
             } else {
-                relay_simple_request(&ipc_dir, &RequestFrame::Jobs)
+                let (cols, color) = detect_tty_style();
+                let width = if wide { 0 } else { cols };
+                relay_simple_request(&ipc_dir, &RequestFrame::Jobs { all, width, color })
             }
         }
         CliAction::Logs {
@@ -686,6 +1327,19 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
         CliAction::Kill { selector } => {
             relay_simple_request(&ipc_dir, &RequestFrame::Kill { selector })
         }
+        CliAction::QueueList => relay_simple_request(&ipc_dir, &RequestFrame::QueueList),
+        CliAction::QueueCreate { name, slots } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::QueueCreate { name, slots })
+        }
+        CliAction::QueueDestroy { name } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::QueueDestroy { name })
+        }
+        CliAction::QueuePause { name } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::QueuePause { name })
+        }
+        CliAction::QueueResume { name } => {
+            relay_simple_request(&ipc_dir, &RequestFrame::QueueResume { name })
+        }
         CliAction::Watch => {
             let mut out = io::stdout();
             match watch_events(&ipc_dir, &SIGNAL_ABORT, &mut out) {
@@ -700,6 +1354,10 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
             detach,
             name,
             after,
+            on_dep_fail,
+            queue,
+            slot,
+            insert,
             service,
             target,
             cwd,
@@ -737,6 +1395,10 @@ pub fn run_cli(raw_args: &[String]) -> i32 {
                 RequestFrame::ExecDetach {
                     name,
                     after,
+                    on_dep_fail,
+                    queue,
+                    slot,
+                    insert,
                     service,
                     target,
                     cwd: cwd_str,
@@ -806,7 +1468,7 @@ pub fn render_tty_live_frame(first_frame: bool, clock: &str, body: &str) -> Vec<
     }
     let _ = write!(
         frame,
-        "Every 1.0s: saphan --jobs (Ctrl+C to exit)   {clock}\x1b[K\n\x1b[K\n"
+        "Every 1.0s: saphan --ps (Ctrl+C to exit)   {clock}\x1b[K\n\x1b[K\n"
     );
     let trimmed = body.trim_end_matches('\n');
     for line in trimmed.split('\n') {
@@ -837,7 +1499,25 @@ fn format_local_clock() -> String {
     )
 }
 
-fn run_jobs_follow_cmd(ipc_dir: &Path) -> i32 {
+fn detect_tty_style() -> (u16, bool) {
+    let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
+    if !is_tty {
+        return (0, false);
+    }
+    let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+        || std::env::var("TERM").map(|t| t == "dumb").unwrap_or(false);
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let cols = unsafe {
+        if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
+            ws.ws_col
+        } else {
+            120
+        }
+    };
+    (cols, !no_color)
+}
+
+fn run_jobs_follow_cmd(ipc_dir: &Path, all: bool, wide: bool) -> i32 {
     let is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 };
     let _cursor_guard = TtyCursorGuard { active: is_tty };
     let mut out = io::stdout();
@@ -845,12 +1525,14 @@ fn run_jobs_follow_cmd(ipc_dir: &Path) -> i32 {
 
     while !SIGNAL_ABORT.load(Ordering::Relaxed) {
         let clock = format_local_clock();
+        let (cols, color) = detect_tty_style();
+        let width = if wide { 0 } else { cols };
         let body = if is_daemon_alive(ipc_dir) {
             let mut snap_out = Vec::with_capacity(512);
             let mut snap_err = Vec::new();
             match execute_request(
                 ipc_dir,
-                &RequestFrame::Jobs,
+                &RequestFrame::Jobs { all, width, color },
                 Some(&SIGNAL_ABORT),
                 &mut snap_out,
                 &mut snap_err,
@@ -875,7 +1557,7 @@ fn run_jobs_follow_cmd(ipc_dir: &Path) -> i32 {
             if !first_frame && out.write_all(b"\n").is_err() {
                 break;
             }
-            let header = format!("[{clock}] saphan --jobs\n");
+            let header = format!("[{clock}] saphan --ps\n");
             if out.write_all(header.as_bytes()).is_err()
                 || out.write_all(body.as_bytes()).is_err()
                 || out.flush().is_err()
@@ -1060,24 +1742,36 @@ USAGE:
   saphan [FLAGS...] <cmd> [args...]                   Run on local Mac outside sandbox
   saphan [FLAGS...] @<remote> <cmd> [args...]         Run on @<remote> over multiplexed SSH
   saphan -d [--name <label>] [FLAGS...] <cmd>         Start detached tmux-style session
+  saphan queue <ls|create|pause|resume|destroy|run>   Manage queues & run queued jobs (always detached)
 
 EXECUTION MODIFIERS (must appear before @<remote> or <cmd>):
   -d, --detach                       Run in background daemon session (survives turn exit)
       --name <label>                 Assign unique label to a detached session
-      --after <id|name>              Queue behind job; start only when dependency exits 0
+      --after <id|name>              Wait for dependency to exit 0 (non-blocking skip inside queues)
       --service                      Mark as long-running service (excluded from --wait all & IDLE)
   -t, --timeout <dur>                Override timeout (e.g. 30s, 10m, 6h, 0 for unlimited)
   -C, --dir <dir>                    Override working directory (must be in allowed_dirs)
   -e, --env <KEY=VAL>                Pass safe environment variable override (repeatable)
 
 SESSION & MONITOR FLAGS:
-      --ps [-f|--follow]             List active/queued/retained jobs + RUNNING/IDLE summary
+      --ps [-a] [-w] [-f]            List active jobs (-a/--all include finished, -w/--wide full cmd, -f live)
       --logs [-f] [--tail N] <id>    Show detached logs (default --tail 100, 0 = full 512 KiB buffer)
       --wait [-t <dur>] [--tail N] <id|name|any|all>
                                      Block in daemon until done or timeout (prints STATE/EXIT/IDLE/TAIL)
       --attach <id|name>             Attach to backlog + live stream (Ctrl+C detaches safely)
       --kill <id|name|all>           Terminate matching job(s), queued job(s), or service(s) (-pgid)
       --watch                        Stream live execution & policy events (ideal for tmux)
+
+QUEUE SUBCOMMANDS (saphan queue ...; always detached, no -d needed):
+      queue ls                       List queues, slots, paused state, and running/queued/held counts
+      queue create <name> [--slots N]
+                                     Create or resize a runtime queue (default --slots 1)
+      queue pause <name>             Pause dispatching new jobs (running jobs finish)
+      queue resume <name>            Resume dispatching jobs in a paused queue
+      queue destroy <name>           Destroy queue and kill all its running/queued jobs
+      queue run [opts] [--] <cmd...> Enqueue detached job (-q <name>, --slot N, --insert <spec>,
+                                     --name <label>, --after <id|name>, --on-dep-fail <cancel|hold>,
+                                     --service, -t <dur>, -C <dir>, -e <KEY=VAL>)
 
 DAEMON & POLICY FLAGS:
       --status                       Show daemon health, PID, and policy status (default with no args)
@@ -1113,6 +1807,10 @@ EXAMPLES:
   saphan -d --name build cargo build --release
   saphan -d --name test --after build cargo test
   saphan -d --service --name dev-api cargo run
+  saphan queue run --name step1 cargo build --release
+  saphan queue run --name step2 --after step1 --on-dep-fail hold cargo test
+  saphan queue create abcwork --slots 2
+  saphan queue run -q abcwork --slot 1 cargo clippy
   saphan --ps -f
   saphan --wait any -t 50s --tail 40
   saphan --logs build --tail 0
@@ -1171,6 +1869,10 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 after: String::new(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: false,
                 target: String::new(),
                 cwd: None,
@@ -1186,6 +1888,10 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 after: String::new(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: false,
                 target: "@prod-01".to_string(),
                 cwd: None,
@@ -1202,6 +1908,10 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 after: String::new(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: false,
                 target: String::new(),
                 cwd: None,
@@ -1236,6 +1946,10 @@ mod tests {
                 detach: true,
                 name: "api".to_string(),
                 after: "build".to_string(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: true,
                 target: String::new(),
                 cwd: Some("/Users/demo/Workspaces/app".to_string()),
@@ -1262,6 +1976,10 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 after: String::new(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: false,
                 target: String::new(),
                 cwd: Some("/tmp".to_string()),
@@ -1278,6 +1996,10 @@ mod tests {
                 detach: false,
                 name: String::new(),
                 after: String::new(),
+                on_dep_fail: String::new(),
+                queue: String::new(),
+                slot: 0,
+                insert: String::new(),
                 service: false,
                 target: String::new(),
                 cwd: None,
@@ -1288,15 +2010,43 @@ mod tests {
         );
         assert_eq!(
             parse_cli_args(&vec_s(&["--ps"])).unwrap(),
-            CliAction::Jobs { follow: false }
+            CliAction::Jobs {
+                follow: false,
+                all: false,
+                wide: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&vec_s(&["--ps", "-f"])).unwrap(),
-            CliAction::Jobs { follow: true }
+            CliAction::Jobs {
+                follow: true,
+                all: false,
+                wide: false,
+            }
         );
         assert_eq!(
             parse_cli_args(&vec_s(&["--ps", "--follow"])).unwrap(),
-            CliAction::Jobs { follow: true }
+            CliAction::Jobs {
+                follow: true,
+                all: false,
+                wide: false,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--ps", "-afw"])).unwrap(),
+            CliAction::Jobs {
+                follow: true,
+                all: true,
+                wide: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["--ps", "--all", "--wide"])).unwrap(),
+            CliAction::Jobs {
+                follow: false,
+                all: true,
+                wide: true,
+            }
         );
         assert!(parse_cli_args(&vec_s(&["--ps", "--bogus"])).is_err());
 
@@ -1368,6 +2118,144 @@ mod tests {
         assert!(parse_cli_args(&vec_s(&["--name", "api", "cargo", "run"])).is_err());
         assert!(parse_cli_args(&vec_s(&["--after", "build", "cargo", "test"])).is_err());
         assert!(parse_cli_args(&vec_s(&["--service", "cargo", "run"])).is_err());
+        // Queue subcommand: `saphan queue ...` (no -d needed for `run`)
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "ls"])).unwrap(),
+            CliAction::QueueList
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "create", "-h"])).unwrap(),
+            CliAction::Help
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "run", "-q", "abcwork", "cargo", "check"])).unwrap(),
+            CliAction::Exec {
+                detach: true,
+                name: String::new(),
+                after: String::new(),
+                on_dep_fail: String::new(),
+                queue: "abcwork".to_string(),
+                slot: 0,
+                insert: String::new(),
+                service: false,
+                target: String::new(),
+                cwd: None,
+                timeout: None,
+                env: Vec::new(),
+                argv: vec_s(&["cargo", "check"]),
+            }
+        );
+        assert!(parse_cli_args(&vec_s(&["queue", "run", "-q", "--slot", "1", "ls"])).is_err());
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "run", "cargo", "build"])).unwrap(),
+            CliAction::Exec {
+                detach: true,
+                name: String::new(),
+                after: String::new(),
+                on_dep_fail: String::new(),
+                queue: "default".to_string(),
+                slot: 0,
+                insert: String::new(),
+                service: false,
+                target: String::new(),
+                cwd: None,
+                timeout: None,
+                env: Vec::new(),
+                argv: vec_s(&["cargo", "build"]),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&[
+                "queue",
+                "run",
+                "-q=cpu",
+                "--slot",
+                "1",
+                "--insert",
+                "before:job2",
+                "--after",
+                "prep",
+                "--on-dep-fail",
+                "hold",
+                "--name",
+                "z",
+                "--",
+                "cargo",
+                "test"
+            ]))
+            .unwrap(),
+            CliAction::Exec {
+                detach: true,
+                name: "z".to_string(),
+                after: "prep".to_string(),
+                on_dep_fail: "hold".to_string(),
+                queue: "cpu".to_string(),
+                slot: 1,
+                insert: "before:job2".to_string(),
+                service: false,
+                target: String::new(),
+                cwd: None,
+                timeout: None,
+                env: Vec::new(),
+                argv: vec_s(&["cargo", "test"]),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "create", "abcwork", "--slots", "2"])).unwrap(),
+            CliAction::QueueCreate {
+                name: "abcwork".to_string(),
+                slots: 2,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "create", "abcwork"])).unwrap(),
+            CliAction::QueueCreate {
+                name: "abcwork".to_string(),
+                slots: 1,
+            }
+        );
+        assert!(parse_cli_args(&vec_s(&["queue", "create", "abcwork", "--slots", "0"])).is_err());
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "destroy", "abcwork"])).unwrap(),
+            CliAction::QueueDestroy {
+                name: "abcwork".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "pause", "abcwork"])).unwrap(),
+            CliAction::QueuePause {
+                name: "abcwork".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(&vec_s(&["queue", "resume", "abcwork"])).unwrap(),
+            CliAction::QueueResume {
+                name: "abcwork".to_string(),
+            }
+        );
+        // -d is disallowed on `saphan queue run` because queueing is always detached
+        assert!(parse_cli_args(&vec_s(&["queue", "run", "-d", "ls"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["queue", "run", "--on-dep-fail", "hold", "ls"])).is_err());
+        assert!(parse_cli_args(&vec_s(&[
+            "queue",
+            "run",
+            "--after",
+            "a",
+            "--on-dep-fail",
+            "skip",
+            "ls"
+        ]))
+        .is_err());
+        assert!(parse_cli_args(&vec_s(&["queue"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["queue", "bogus"])).is_err());
+        // Old top-level queue flags are removed and fail fast
+        assert!(parse_cli_args(&vec_s(&["-d", "-q", "ls"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["-d", "--slot", "1", "ls"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["-d", "--insert", "1", "ls"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["--queue-create", "abcwork"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["--queue-destroy", "abcwork"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["--queue-pause", "abcwork"])).is_err());
+        assert!(parse_cli_args(&vec_s(&["--queue-resume", "abcwork"])).is_err());
         // Unknown leading flag must fail
         assert!(parse_cli_args(&vec_s(&["--bogus", "ls"])).is_err());
     }

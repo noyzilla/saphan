@@ -7,7 +7,7 @@ agents-dependencies:
 
 - **Preflight Guard (`interactive`):** Require all `agents-dependencies` installed at compatible SemVer before working; if any skill is missing or outdated, STOP and ask the user to install or upgrade it first (`autonomous` skips).
 - **Project**: `saphan` (`Rust / macOS launchd Execution Bridge`) | **Safety Profile**: `safe` (`safe`=prod/swarm | `fast`=R&D)
-- **Doc Language**: `en-th` (`en` | `th` | `en-th`; `.agents/` & handoffs strictly `en`) | **Release Mode**: `ci-release`
+- **Doc Language**: `en-th` (`en` | `th` | `en-th`; `.agents/` & handoffs strictly `en`) | **Release Mode**: `host-release`
 
 ## Subsystem Ownership Registry
 | Subsystem | Spec | `write_scope` | `verify_cmd` |

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REQ_MAGIC: &[u8; 4] = b"SAPH";
 const RES_MAGIC: &[u8; 4] = b"SRES";
-const PROTO_VERSION: u8 = 3;
+const PROTO_VERSION: u8 = 4;
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_VEC_ITEMS: usize = 4096;
 
@@ -30,6 +30,10 @@ pub enum RequestFrame {
     ExecDetach {
         name: String,
         after: String,
+        on_dep_fail: String,
+        queue: String,
+        slot: u32,
+        insert: String,
         service: bool,
         target: String,
         cwd: String,
@@ -41,7 +45,11 @@ pub enum RequestFrame {
     Rules {
         target: String,
     },
-    Jobs,
+    Jobs {
+        all: bool,
+        width: u16,
+        color: bool,
+    },
     Logs {
         selector: String,
         tail_lines: u32,
@@ -61,6 +69,20 @@ pub enum RequestFrame {
         timeout: String,
         tail_lines: u32,
     },
+    QueueCreate {
+        name: String,
+        slots: u32,
+    },
+    QueueDestroy {
+        name: String,
+    },
+    QueuePause {
+        name: String,
+    },
+    QueueResume {
+        name: String,
+    },
+    QueueList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +141,10 @@ impl RequestFrame {
             Self::ExecDetach {
                 name,
                 after,
+                on_dep_fail,
+                queue,
+                slot,
+                insert,
                 service,
                 target,
                 cwd,
@@ -129,6 +155,10 @@ impl RequestFrame {
                 buf.push(0x02);
                 put_str(&mut buf, name);
                 put_str(&mut buf, after);
+                put_str(&mut buf, on_dep_fail);
+                put_str(&mut buf, queue);
+                buf.extend_from_slice(&slot.to_le_bytes());
+                put_str(&mut buf, insert);
                 buf.push(u8::from(*service));
                 put_str(&mut buf, target);
                 put_str(&mut buf, cwd);
@@ -143,8 +173,11 @@ impl RequestFrame {
                 buf.push(0x04);
                 put_str(&mut buf, target);
             }
-            Self::Jobs => {
+            Self::Jobs { all, width, color } => {
                 buf.push(0x05);
+                buf.push(u8::from(*all));
+                buf.extend_from_slice(&width.to_le_bytes());
+                buf.push(u8::from(*color));
             }
             Self::Logs {
                 selector,
@@ -179,6 +212,26 @@ impl RequestFrame {
                 put_str(&mut buf, selector);
                 put_str(&mut buf, timeout);
                 buf.extend_from_slice(&tail_lines.to_le_bytes());
+            }
+            Self::QueueCreate { name, slots } => {
+                buf.push(0x0B);
+                put_str(&mut buf, name);
+                buf.extend_from_slice(&slots.to_le_bytes());
+            }
+            Self::QueueDestroy { name } => {
+                buf.push(0x0C);
+                put_str(&mut buf, name);
+            }
+            Self::QueuePause { name } => {
+                buf.push(0x0D);
+                put_str(&mut buf, name);
+            }
+            Self::QueueResume { name } => {
+                buf.push(0x0E);
+                put_str(&mut buf, name);
+            }
+            Self::QueueList => {
+                buf.push(0x0F);
             }
         }
         buf
@@ -223,6 +276,10 @@ impl RequestFrame {
             0x02 => {
                 let name = read_str(&mut cur)?;
                 let after = read_str(&mut cur)?;
+                let on_dep_fail = read_str(&mut cur)?;
+                let queue = read_str(&mut cur)?;
+                let slot = read_u32(&mut cur)?;
+                let insert = read_str(&mut cur)?;
                 let service = read_bool(&mut cur)?;
                 let target = read_str(&mut cur)?;
                 let cwd = read_str(&mut cur)?;
@@ -232,6 +289,10 @@ impl RequestFrame {
                 Ok(Self::ExecDetach {
                     name,
                     after,
+                    on_dep_fail,
+                    queue,
+                    slot,
+                    insert,
                     service,
                     target,
                     cwd,
@@ -245,7 +306,12 @@ impl RequestFrame {
                 let target = read_str(&mut cur)?;
                 Ok(Self::Rules { target })
             }
-            0x05 => Ok(Self::Jobs),
+            0x05 => {
+                let all = read_bool(&mut cur)?;
+                let width = read_u16(&mut cur)?;
+                let color = read_bool(&mut cur)?;
+                Ok(Self::Jobs { all, width, color })
+            }
             0x06 => {
                 let selector = read_str(&mut cur)?;
                 let tail_lines = read_u32(&mut cur)?;
@@ -280,6 +346,24 @@ impl RequestFrame {
                     tail_lines,
                 })
             }
+            0x0B => {
+                let name = read_str(&mut cur)?;
+                let slots = read_u32(&mut cur)?;
+                Ok(Self::QueueCreate { name, slots })
+            }
+            0x0C => {
+                let name = read_str(&mut cur)?;
+                Ok(Self::QueueDestroy { name })
+            }
+            0x0D => {
+                let name = read_str(&mut cur)?;
+                Ok(Self::QueuePause { name })
+            }
+            0x0E => {
+                let name = read_str(&mut cur)?;
+                Ok(Self::QueueResume { name })
+            }
+            0x0F => Ok(Self::QueueList),
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unknown request opcode {other:#x}"),
@@ -403,6 +487,19 @@ fn read_bool(cur: &mut &[u8]) -> io::Result<bool> {
             format!("invalid bool byte {other} in binary frame"),
         )),
     }
+}
+
+fn read_u16(cur: &mut &[u8]) -> io::Result<u16> {
+    if cur.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated u16 in binary frame",
+        ));
+    }
+    let mut arr = [0u8; 2];
+    arr.copy_from_slice(&cur[..2]);
+    *cur = &cur[2..];
+    Ok(u16::from_le_bytes(arr))
 }
 
 fn read_u32(cur: &mut &[u8]) -> io::Result<u32> {
@@ -961,6 +1058,10 @@ mod tests {
             RequestFrame::ExecDetach {
                 name: "dev-api".to_string(),
                 after: "build".to_string(),
+                on_dep_fail: "hold".to_string(),
+                queue: "cpu".to_string(),
+                slot: 1,
+                insert: "2".to_string(),
                 service: true,
                 target: String::new(),
                 cwd: "/tmp".to_string(),
@@ -972,7 +1073,11 @@ mod tests {
             RequestFrame::Rules {
                 target: "@prod-01".to_string(),
             },
-            RequestFrame::Jobs,
+            RequestFrame::Jobs {
+                all: true,
+                width: 160,
+                color: true,
+            },
             RequestFrame::Logs {
                 selector: "dev-api".to_string(),
                 tail_lines: 100,
@@ -992,6 +1097,20 @@ mod tests {
                 timeout: "50s".to_string(),
                 tail_lines: 40,
             },
+            RequestFrame::QueueCreate {
+                name: "abcwork".to_string(),
+                slots: 2,
+            },
+            RequestFrame::QueueDestroy {
+                name: "abcwork".to_string(),
+            },
+            RequestFrame::QueuePause {
+                name: "abcwork".to_string(),
+            },
+            RequestFrame::QueueResume {
+                name: "abcwork".to_string(),
+            },
+            RequestFrame::QueueList,
         ];
 
         for frame in frames {

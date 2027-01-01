@@ -1,10 +1,10 @@
 # Saphan (สะพาน)
 
-Workstation-only macOS execution bridge written in Rust for running policy-approved commands outside socket-restricted sandboxes on `local` or `@<remote>` hosts over multiplexed OpenSSH, powered by pure POSIX Named Pipes (`mkfifo`) and `tmux`-style detachable sessions.
+Workstation-only macOS execution bridge written in Rust for running policy-approved commands outside socket-restricted sandboxes on `local` or `@<remote>` hosts over multiplexed OpenSSH, powered by pure POSIX Named Pipes (`mkfifo`), `tmux`-style detachable sessions, and slot-managed work-stealing queues.
 
 ## Build & Install (macOS)
 
-Compile the release binary and install it directly to `/usr/local/bin/saphan` (a real binary rather than a symlink into `~/.cargo/bin`, since macOS desktop sandboxes hide `~/.cargo`):
+Compile the release binary and install it directly to `/usr/local/bin/saphan` (a real binary rather than a symlink into `~/.cargo/bin`, since macOS desktop sandboxes hide `~/.cargo`). Running `saphan --enable` installs or restarts the LaunchAgent onto the updated binary and IPC protocol:
 
 ```sh
 cargo test
@@ -52,13 +52,24 @@ saphan curl -s https://myapp.web.oops/health | jq .
 saphan @prod-01 ls -l
 
 # tmux-style detached background sessions & live operator monitors
-saphan -d --name api cargo run
+saphan -d --service --name api cargo run
 saphan --ps -f
+saphan --ps -a
 saphan --logs api --tail 50 -f
 saphan --logs api --tail 0
 saphan --attach api
 saphan --kill api
 saphan --watch
+
+# Slot-managed work-stealing queues (always detached — no -d needed)
+saphan queue ls
+saphan queue run --name build cargo build --release
+saphan queue run --name test --after build --on-dep-fail hold cargo test
+saphan queue create abcwork --slots 2
+saphan queue run -q abcwork --slot 1 cargo test --all
+saphan queue pause abcwork
+saphan queue resume abcwork
+saphan queue destroy abcwork
 ```
 
 ## Documentation
